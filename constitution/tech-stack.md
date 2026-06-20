@@ -105,15 +105,27 @@ Each worker agent (Lore Keeper, Gameplay Recommender, Hardware Expert) is a self
 
 ## 6. API Gateway
 
-**Stack:** NestJS + Fastify adapter
+**Stack:** NestJS + Fastify adapter + `@nestjs/websockets` (socket.io gateway)
 
-The API Service is the single HTTP entry point for all clients. NestJS provides the structured, DI-based service layer consistent with the rest of the backend. The Fastify adapter replaces the default Express adapter for better throughput and built-in JSON schema validation with no change to the NestJS application code.
+The API Service is the single entry point for all clients. NestJS provides the structured, DI-based service layer consistent with the rest of the backend. The Fastify adapter handles HTTP; a `@nestjs/websockets` gateway (socket.io) handles the real-time chat channel.
+
+**Why WebSockets for chat:** Chat is inherently bidirectional and session-scoped. A persistent WebSocket connection eliminates per-message HTTP overhead, enables streaming token delivery from the generation LLM without SSE plumbing, and allows the server to push clarification prompts (when router confidence < 0.7) without the client polling. Internal service calls (agent → retriever, agent → reranker) remain HTTP — they are point-to-point request/response, not streaming.
 
 **Why NestJS + Fastify over standalone Express:** Fastify delivers meaningfully better request throughput and schema validation out of the box. NestJS keeps the API Service architecturally consistent with the Retriever and Reranker services — one framework across all Node.js services.
 
 **Endpoints:**
-- `POST /chat` — `{ session_id, message }` → `{ response, agent_used, sources }`
+- `WS /ws?session_id=<id>` — persistent WebSocket connection; session_id passed as a query param at connect time
 - `GET /health` — probes all downstream services (Retriever, Reranker, Postgres)
+
+**WebSocket message protocol (JSON):**
+
+| Direction | Event | Payload |
+|---|---|---|
+| Client → Server | `message` | `{ content: string }` |
+| Server → Client | `response` | `{ content: string, agent_used: "LORE"\|"RECOMMENDATION"\|"HARDWARE"\|"GENERAL_CHAT", sources?: ChunkResult[] }` |
+| Server → Client | `chunk` | `{ content: string }` — one event per streamed token (future streaming support) |
+| Server → Client | `clarification` | `{ message: string }` — when router confidence < 0.7 |
+| Server → Client | `error` | `{ message: string }` |
 
 The Router Agent is an internal module within the API Service in phase 1, not a separate HTTP service. It may be extracted to its own service later if routing latency or isolation requirements warrant it.
 
@@ -168,3 +180,4 @@ Remaining open choices, documented so they are not relitigated without new infor
 **Resolved decisions:**
 - **Per-agent DB vs. shared DB with namespaces:** Resolved — one Postgres+pgvector instance and one retriever service per agent. Hard isolation, independent schema and HNSW tuning, shared retriever codebase.
 - **Express vs. Fastify for API gateway:** Resolved — NestJS + Fastify adapter across all services.
+- **REST vs. WebSockets for client-facing chat:** Resolved — WebSockets (`@nestjs/websockets` + socket.io) for the CLI ↔ API Service channel. Internal service-to-service calls (agent → retriever, agent → reranker) remain HTTP REST. Rationale: persistent connection eliminates per-message overhead, enables streaming token delivery, and allows server-initiated clarification prompts.

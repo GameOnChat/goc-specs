@@ -46,12 +46,12 @@ The product has a real HTTP API, a CLI client, a Router Agent, and a Reranker. A
 - [ ] Initially hardcoded to route only to Lore Keeper; expand as agents are added
 - [ ] 30+ labeled routing unit tests, target >= 90% classification accuracy
 
-**API Service (NestJS + Fastify):**
-- [ ] `POST /chat`: `{ session_id, message }` → `{ response, agent_used, sources }`
-- [ ] Session/conversation memory: window buffer per `session_id`
+**API Service (NestJS + Fastify + `@nestjs/websockets`):**
+- [ ] WebSocket gateway `WS /ws?session_id=<id>`: accepts `message` events, emits `response`, `chunk`, `clarification`, and `error` events
+- [ ] Session/conversation memory: window buffer per `session_id`, keyed at connection time
 - [ ] `GET /health`: probes all agent retrievers, Reranker, and their DBs
 - [ ] Structured JSON logging: `session_id`, `route`, `latency_ms`, `tokens_used`
-- [ ] Rate limiting + API key auth
+- [ ] Rate limiting + API key auth (enforced at WebSocket handshake)
 - [ ] Docker Compose service definitions for all services
 
 **Reranker Service (NestJS + Fastify + Cohere):**
@@ -61,12 +61,13 @@ The product has a real HTTP API, a CLI client, a Router Agent, and a Reranker. A
 - [ ] Graceful degradation: fall through to un-reranked results if unavailable
 
 **CLI Chat Client:**
-- [ ] Node.js terminal client (`readline` or `inquirer`)
-- [ ] Connects to `POST /chat` (configurable `API_BASE_URL`)
+- [ ] Node.js terminal client (`readline` or `inquirer`, `socket.io-client`)
+- [ ] Opens persistent WebSocket connection to `WS /ws?session_id=<id>` (configurable `API_BASE_URL`)
+- [ ] Sends user input as `message` events; renders `response`, `chunk`, `clarification`, and `error` events
 - [ ] Displays agent attribution: `[Lore Keeper]`, `[Recommender]`, etc.
 - [ ] `/sources` command to view retrieved chunks
-- [ ] Session persistence across turns (`session_id`)
-- [ ] Streaming response display if API supports SSE
+- [ ] Session persistence across turns (session_id stable for the process lifetime)
+- [ ] Progressive token display via `chunk` events when streaming is enabled
 
 ---
 
@@ -135,7 +136,7 @@ All three agents are grounded, self-correcting, and evaluated against labeled te
 
 Ideas that are not on the active roadmap but worth tracking.
 
-- **Streaming responses:** SSE or chunked transfer from the API Service to the CLI for lower perceived latency on long GPT-4o answers
+- **Streaming responses:** Stream generation tokens via `chunk` WebSocket events from the API Service to the CLI for lower perceived latency on long GPT-4o answers
 - **Graph-based lore retrieval:** Model character/faction relationships as a graph for multi-hop queries ("Who are all the factions that serve Malenia?")
 - **`fetch_user_library` tool:** Integrate with Steam API to avoid recommending games the user already owns
 - **Multi-user production deployment:** Redis-backed session memory, PgBouncer connection pooling per retriever DB

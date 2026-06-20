@@ -68,11 +68,14 @@ answer them.
 │                          CLI Chat Client                            │
 │              (Node.js, readline/inquirer, session_id)               │
 └───────────────────────────┬─────────────────────────────────────────┘
-                            │  POST /chat { session_id, message }
+                            │  WS /ws?session_id=<id>
+                            │  send: { type:"message", content }
+                            │  recv: { type:"response"|"chunk"|"clarification"|"error", ... }
                             ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                         API Service                                 │
-│          (Express/Fastify — single HTTP gateway for all clients)    │
+│    (NestJS + Fastify + @nestjs/websockets socket.io gateway)        │
+│  • WebSocket gateway: persistent chat channel per session_id        │
 │  • Session/memory management (window buffer per session_id)         │
 │  • Auth (API key), rate limiting, structured logging                │
 │  • GET /health — probes all downstream services                     │
@@ -157,25 +160,39 @@ answer them.
 
 | | |
 |---|---|
-| **Responsibility** | Terminal-based UI. Sends user messages to the API Service. Displays responses, agent attribution, and optional source chunks. |
-| **Does NOT own** | Routing, retrieval, generation, session state (session_id is sent up per turn; state lives in the API Service). |
-| **Tech stack** | Node.js, `readline` or `inquirer` |
-| **Interface** | `POST /chat` on the API Service |
+| **Responsibility** | Terminal-based UI. Opens a persistent WebSocket connection to the API Service. Sends user messages as `message` events. Displays `response`, `chunk`, `clarification`, and `error` events from the server. |
+| **Does NOT own** | Routing, retrieval, generation, session state (session_id is sent at connect time; state lives in the API Service). |
+| **Tech stack** | Node.js, `readline` or `inquirer`, `socket.io-client` |
+| **Interface** | `WS /ws?session_id=<id>` on the API Service |
 
 ### 3.2 API Service
 
 | | |
 |---|---|
-| **Responsibility** | Single HTTP gateway. Owns session/conversation memory (window buffer keyed by `session_id`). Enforces auth (API key) and rate limiting. Logs all request/response pairs with `session_id`, `route`, `latency_ms`, and `tokens_used`. |
+| **Responsibility** | Single entry point for all clients. Exposes a WebSocket gateway (socket.io) for chat and an HTTP endpoint for health checks. Owns session/conversation memory (window buffer keyed by `session_id`). Enforces auth (API key) and rate limiting. Logs all message/response pairs with `session_id`, `route`, `latency_ms`, and `tokens_used`. |
 | **Does NOT own** | Intent classification, retrieval, generation, reranking. |
-| **Tech stack** | Node.js, Express or Fastify |
-| **Exposed endpoints** | `POST /chat`, `GET /health` |
+| **Tech stack** | Node.js, NestJS, Fastify adapter, `@nestjs/websockets`, socket.io |
+| **Exposed endpoints** | `WS /ws` (chat gateway), `GET /health` |
 
-**POST /chat**
+**WebSocket protocol (`WS /ws?session_id=<id>`)**
 
 ```
-Request:  { session_id: string, message: string }
-Response: { response: string, agent_used: "LORE" | "RECOMMENDATION" | "HARDWARE" | "GENERAL_CHAT", sources?: ChunkResult[] }
+Client connects:  WS /ws?session_id=abc123
+
+Client → Server  (event: "message"):
+  { content: string }
+
+Server → Client  (event: "response"):
+  { content: string, agent_used: "LORE" | "RECOMMENDATION" | "HARDWARE" | "GENERAL_CHAT", sources?: ChunkResult[] }
+
+Server → Client  (event: "chunk"):
+  { content: string }  — one event per streamed token (future streaming support)
+
+Server → Client  (event: "clarification"):
+  { message: string }  — emitted when router confidence < 0.7; client must reply with a "message" event
+
+Server → Client  (event: "error"):
+  { message: string }
 ```
 
 ### 3.3 Router Agent
@@ -247,7 +264,8 @@ A complete trace from user typing a question to receiving an answer:
 
 ```
 Step 1: User types a message in the CLI Chat Client.
-        CLI sends: POST /chat { session_id: "abc123", message: "Why did Malenia fight Radahn?" }
+        CLI sends WebSocket event "message" on existing connection (session_id: "abc123"):
+        { content: "Why did Malenia fight Radahn?" }
 
 Step 2: API Service receives the request.
         - Loads conversation history for session_id "abc123" (window buffer, last N turns).
@@ -298,9 +316,10 @@ Step 11: Lore Keeper Agent calls GPT-4o (large context, strong narrative reasoni
 Step 12: Agent returns { response, sources } to the API Service.
 
 Step 13: API Service appends the assistant turn to session history.
-         Returns to CLI: { response: "...", agent_used: "LORE", sources: [...] }
+         Emits WebSocket event "response" to the client:
+         { content: "...", agent_used: "LORE", sources: [...] }
 
-Step 14: CLI displays the response with "[Lore Keeper]" attribution.
+Step 14: CLI receives the "response" event and displays it with "[Lore Keeper]" attribution.
          User can type /sources to see retrieved chunks.
 ```
 
@@ -645,21 +664,23 @@ pipeline scripts must be updated to write `agent_namespace` at chunk creation ti
 
 ### Protocol
 
-All inter-service communication uses HTTP/1.1 REST with JSON payloads. No message queues or gRPC
-in phase 1 (adds operational complexity without measurable latency benefit at this scale).
+The CLI ↔ API Service channel uses **WebSockets** (socket.io). All internal service-to-service
+communication (agent → retriever, agent → reranker) uses HTTP/1.1 REST with JSON payloads.
+No message queues or gRPC in phase 1 (adds operational complexity without measurable latency
+benefit at this scale).
 
 ### Call graph
 
 ```
 CLI Chat Client
-  → POST /chat → API Service
+  ⇄ WS /ws?session_id=<id> ⇄ API Service (WebSocket gateway)
       → [internal] Router Agent
       → [internal] Worker Agent
           → POST /retrieve → Retriever Service
               → POST /rerank → Reranker Service (when RERANKER_ENABLED=true)
           ← reranked chunks
       ← structured answer
-  ← { response, agent_used, sources }
+  ← emit "response" { content, agent_used, sources }
 ```
 
 ### Error handling
@@ -755,8 +776,8 @@ be implemented until this column is added and backfilled.
 
 ### Future work (not in current roadmap)
 
-- **Streaming responses:** SSE or chunked transfer from the API Service to the CLI for perceived
-  lower latency on long GPT-4o answers.
+- **Streaming responses:** Stream generation tokens via `chunk` WebSocket events from the API
+  Service to the CLI for lower perceived latency on long GPT-4o answers.
 - **Multi-user production deployment:** Replace in-process session memory with Redis. Add Postgres
   connection pooling via PgBouncer.
 - **Evaluation harness:** Automated retrieval quality scoring (MRR, nDCG) and generation quality
