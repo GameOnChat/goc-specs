@@ -19,11 +19,7 @@ The data pipeline, vector store, and basic retriever are live. The system can in
 The first end-to-end working chatbot path. A user can ask a lore question about a game and receive an accurate, grounded answer sourced from Fandom wiki data.
 
 **Lore Keeper Retriever + DB (`goc-retriever-lore` / `goc-db-lore`):**
-- [ ] Scaffold `goc-retriever-lore` as a NestJS service with its own Postgres+pgvector instance
-- [ ] `POST /retrieve` with `{ query, filters, top_k }`
-- [ ] Query embedding via OpenAI `text-embedding-3-small` (384 dims)
-- [ ] pgvector HNSW search with metadata filters (`universe`, `doc_type`)
-- [ ] Returns `[{ text, metadata, score }]`
+- [ ] Deploy `goc-rag-retriever` as `goc-retriever-lore` with lore-scoped env vars (`DATABASE_URL` → `goc-db-lore`, `AGENT_NAMESPACE=lore`)
 - [ ] Update ingestion scripts to populate `goc-db-lore`
 
 **Lore Keeper agent:**
@@ -76,11 +72,9 @@ The product has a real HTTP API, a CLI client, a Router Agent, and a Reranker. A
 A user can describe their taste in games and receive a personalized recommendation with a "Why you'll like it" justification grounded in real review and metadata.
 
 **Recommender Retriever + DB (`goc-retriever-recommender` / `goc-db-recommender`):**
-- [ ] Scaffold `goc-retriever-recommender` (same NestJS codebase, separate DB instance)
+- [ ] Deploy `goc-rag-retriever` as `goc-retriever-recommender` with recommender-scoped env vars (`DATABASE_URL` → `goc-db-recommender`, `AGENT_NAMESPACE=recommender`)
 - [ ] Source and ingest game metadata: title, genre, tags, developer, release year (IGDB API or Kaggle)
 - [ ] Source and ingest review/sentiment data: Steam summaries, Metacritic, user reviews
-- [ ] Embed with rich metadata: genre, tags, release_year, sentiment_score
-- [ ] pgvector HNSW search with metadata filters (genre, tags, release_year, platform)
 
 **Recommender agent:**
 - [ ] Implement Gameplay Recommender (LangChain.js, GPT-4o or `claude-sonnet-4-6`)
@@ -96,11 +90,10 @@ A user can describe their taste in games and receive a personalized recommendati
 A user can describe their PC specs and ask whether they can run a specific game. The agent delivers a clear Can Run / Cannot Run / Borderline verdict with recommended settings.
 
 **Hardware Retriever + DB (`goc-retriever-hardware` / `goc-db-hardware`):**
-- [ ] Scaffold `goc-retriever-hardware` (same NestJS codebase, separate DB instance)
+- [ ] Deploy `goc-rag-retriever` as `goc-retriever-hardware` with hardware-scoped env vars (`DATABASE_URL` → `goc-db-hardware`, `AGENT_NAMESPACE=hardware`)
 - [ ] Source and ingest system requirements for thousands of games (PCGamingWiki API or scrape)
 - [ ] Source and ingest GPU/CPU benchmark hierarchy data
 - [ ] Source and ingest PCGamingWiki known bugs, fixes, and optimal settings pages
-- [ ] pgvector HNSW search with metadata filters (game_name, doc_type, platform)
 
 **Hardware Expert agent:**
 - [ ] Implement Hardware Expert (LangChain.js, GPT-4o-mini)
