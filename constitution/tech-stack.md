@@ -93,7 +93,7 @@ The Reranker is bypassed during development via `RERANKER_ENABLED=false`.
 
 ## 5. Agent Layer
 
-**Stack:** LangChain.js (chains, tool definitions, ReAct loop, memory primitives)
+**Stack:** NestJS + LangChain.js (chains, tool definitions, ReAct loop, memory primitives)
 
 Each worker agent (Lore Keeper, Gameplay Recommender, Hardware Expert) is a self-contained LangChain.js chain. Agents receive a user query and conversation history, call the Retriever and Reranker via HTTP, construct a grounded prompt, call the generation LLM, and return a structured answer.
 
