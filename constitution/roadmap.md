@@ -1,0 +1,146 @@
+# Roadmap
+
+## Milestone 0: Infrastructure — COMPLETE
+
+The data pipeline, vector store, and basic retriever are live. The system can ingest, chunk, embed, and semantically search game wiki content.
+
+- [x] Postgres + pgvector running in Docker
+- [x] Fandom MediaWiki crawler (`wiki-scraper-script.js`)
+- [x] LlamaIndex `SentenceSplitter` chunker (`document-chunker.js`)
+- [x] OpenAI `text-embedding-3-small` embedder at 384 dims (`embedder.js`)
+- [x] HNSW index (`vector_ip_ops`)
+- [x] Basic `POST /retrieve` endpoint (no per-agent DB yet)
+- [x] Initial games ingested: Fallout, Elden Ring, ESO, and more
+
+---
+
+## Milestone 1: Lore Keeper MVP — PLANNED
+
+The first end-to-end working chatbot path. A user can ask a lore question about a game and receive an accurate, grounded answer sourced from Fandom wiki data.
+
+**Lore Keeper Retriever + DB (`goc-retriever-lore` / `goc-db-lore`):**
+- [ ] Scaffold `goc-retriever-lore` as a NestJS service with its own Postgres+pgvector instance
+- [ ] `POST /retrieve` with `{ query, filters, top_k }`
+- [ ] Query embedding via OpenAI `text-embedding-3-small` (384 dims)
+- [ ] pgvector HNSW search with metadata filters (`universe`, `doc_type`)
+- [ ] Returns `[{ text, metadata, score }]`
+- [ ] Update ingestion scripts to populate `goc-db-lore`
+
+**Lore Keeper agent:**
+- [ ] Implement Lore Keeper agent (LangChain.js, GPT-4o)
+- [ ] System prompt: storytelling historian, grounded in retrieved context only
+- [ ] Tool: `search_lore_database(universe, query)` — calls `goc-retriever-lore` with `filters.universe`
+- [ ] Tool: `summarize_timeline_events(character_name)` — retrieves all chunks mentioning a character, synthesizes chronological history
+
+---
+
+## Milestone 2: Full Service Stack — PLANNED
+
+The product has a real HTTP API, a CLI client, a Router Agent, and a Reranker. Any query can be typed into the CLI and routed to the Lore Keeper end-to-end.
+
+**Router Agent:**
+- [ ] Zero-shot JSON classification: `{ route: LORE | RECOMMENDATION | HARDWARE | GENERAL_CHAT, confidence: float }`
+- [ ] LLM: GPT-4o-mini or `claude-haiku-4-5`
+- [ ] Fallback to `GENERAL_CHAT` for unclassified queries
+- [ ] Confidence threshold: if < 0.7, prompt user for clarification before routing
+- [ ] Initially hardcoded to route only to Lore Keeper; expand as agents are added
+- [ ] 30+ labeled routing unit tests, target >= 90% classification accuracy
+
+**API Service (NestJS + Fastify):**
+- [ ] `POST /chat`: `{ session_id, message }` → `{ response, agent_used, sources }`
+- [ ] Session/conversation memory: window buffer per `session_id`
+- [ ] `GET /health`: probes all agent retrievers, Reranker, and their DBs
+- [ ] Structured JSON logging: `session_id`, `route`, `latency_ms`, `tokens_used`
+- [ ] Rate limiting + API key auth
+- [ ] Docker Compose service definitions for all services
+
+**Reranker Service (NestJS + Fastify + Cohere):**
+- [ ] `POST /rerank`: `{ query, candidates, top_k }` → `{ results: [{ text, metadata, score }] }`
+- [ ] Cohere Rerank API (`rerank-english-v3.0`) as initial implementation
+- [ ] `RERANKER_ENABLED` env toggle for dev bypass
+- [ ] Graceful degradation: fall through to un-reranked results if unavailable
+
+**CLI Chat Client:**
+- [ ] Node.js terminal client (`readline` or `inquirer`)
+- [ ] Connects to `POST /chat` (configurable `API_BASE_URL`)
+- [ ] Displays agent attribution: `[Lore Keeper]`, `[Recommender]`, etc.
+- [ ] `/sources` command to view retrieved chunks
+- [ ] Session persistence across turns (`session_id`)
+- [ ] Streaming response display if API supports SSE
+
+---
+
+## Milestone 3: Gameplay Recommender — PLANNED
+
+A user can describe their taste in games and receive a personalized recommendation with a "Why you'll like it" justification grounded in real review and metadata.
+
+**Recommender Retriever + DB (`goc-retriever-recommender` / `goc-db-recommender`):**
+- [ ] Scaffold `goc-retriever-recommender` (same NestJS codebase, separate DB instance)
+- [ ] Source and ingest game metadata: title, genre, tags, developer, release year (IGDB API or Kaggle)
+- [ ] Source and ingest review/sentiment data: Steam summaries, Metacritic, user reviews
+- [ ] Embed with rich metadata: genre, tags, release_year, sentiment_score
+- [ ] pgvector HNSW search with metadata filters (genre, tags, release_year, platform)
+
+**Recommender agent:**
+- [ ] Implement Gameplay Recommender (LangChain.js, GPT-4o or `claude-sonnet-4-6`)
+- [ ] System prompt: personalized curator, always includes "Why you'll like it" grounded in context
+- [ ] Tool: `vector_search_games(query, filters)` — calls `goc-retriever-recommender`
+- [ ] Tool: `fetch_current_price(game_id)` — CheapShark or Steam API
+- [ ] Wire Router Agent to route `RECOMMENDATION` queries to this agent
+
+---
+
+## Milestone 4: Hardware and Tech Support Expert — PLANNED
+
+A user can describe their PC specs and ask whether they can run a specific game. The agent delivers a clear Can Run / Cannot Run / Borderline verdict with recommended settings.
+
+**Hardware Retriever + DB (`goc-retriever-hardware` / `goc-db-hardware`):**
+- [ ] Scaffold `goc-retriever-hardware` (same NestJS codebase, separate DB instance)
+- [ ] Source and ingest system requirements for thousands of games (PCGamingWiki API or scrape)
+- [ ] Source and ingest GPU/CPU benchmark hierarchy data
+- [ ] Source and ingest PCGamingWiki known bugs, fixes, and optimal settings pages
+- [ ] pgvector HNSW search with metadata filters (game_name, doc_type, platform)
+
+**Hardware Expert agent:**
+- [ ] Implement Hardware Expert (LangChain.js, GPT-4o-mini)
+- [ ] System prompt: analytical hardware advisor, always outputs Can Run / Cannot Run / Borderline verdict
+- [ ] Tool: `check_sys_reqs(game_name)` — calls `goc-retriever-hardware` with `doc_type='sys_reqs'`
+- [ ] Tool: `compare_hardware(user_component, required_component)` — logic tool using benchmark hierarchy
+- [ ] Structured output validation: response must include a verdict field
+- [ ] Wire Router Agent to route `HARDWARE` queries to this agent
+
+---
+
+## Milestone 5: Quality and Evaluation — PLANNED
+
+All three agents are grounded, self-correcting, and evaluated against labeled test sets. Retrieval quality is measurably good.
+
+**Advanced retrieval (all agents):**
+- [ ] Query expansion/rewriting: LLM pre-step to improve semantic matching before retrieval
+- [ ] Hybrid search: BM25/keyword (`tsvector`) + semantic (pgvector) — prioritize for Hardware Agent first
+- [ ] Reranker benchmark: compare MRR/nDCG with and without reranking on 20+ queries per agent
+
+**Self-correction (all agents):**
+- [ ] Self-reflection step: agent reviews its own generated answer against retrieved context before responding
+- [ ] Multi-step ReAct loop: Think → Act (tool call) → Observe → Answer
+
+**Evaluation:**
+- [ ] Lore Keeper: 20+ lore questions across multiple universes, score retrieval recall and answer accuracy
+- [ ] Recommender: 20+ nuanced taste queries, score relevance and justification quality
+- [ ] Hardware Expert: 15+ spec-vs-game queries, verify verdict accuracy
+
+---
+
+## Icebox
+
+Ideas that are not on the active roadmap but worth tracking.
+
+- **Streaming responses:** SSE or chunked transfer from the API Service to the CLI for lower perceived latency on long GPT-4o answers
+- **Graph-based lore retrieval:** Model character/faction relationships as a graph for multi-hop queries ("Who are all the factions that serve Malenia?")
+- **`fetch_user_library` tool:** Integrate with Steam API to avoid recommending games the user already owns
+- **Multi-user production deployment:** Redis-backed session memory, PgBouncer connection pooling per retriever DB
+- **Evaluation harness:** Automated RAGAS scoring on a labeled test set per agent; target retrieval recall >= 0.8 at top-5
+- **Cost monitoring:** Aggregate `tokens_used` per agent to track per-agent LLM cost
+- **Observability:** OpenTelemetry distributed tracing for end-to-end latency breakdown across services
+- **RBAC / user accounts:** `user_id` on session state; prerequisite for `fetch_user_library`
+- **Embedding dimension upgrade:** Increase from 384 to 1536 dims (full `text-embedding-3-small` output) for better retrieval quality before production launch
