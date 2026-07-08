@@ -32,23 +32,23 @@ The first end-to-end working chatbot path. A user can ask a lore question about 
 
 ## Milestone 2: Full Service Stack — PLANNED
 
-The product has a real HTTP API, a CLI client, a Router Agent, and a Reranker. Any query can be typed into the CLI and routed to the Lore Keeper end-to-end.
+The product has a real Router Service, a CLI client, intent classification, and a Reranker. Any query can be typed into the CLI and routed to the Lore Keeper end-to-end. The Router Service owns the WebSocket gateway, session memory, and orchestration.
 
-**Router Agent:**
-- [ ] Zero-shot JSON classification: `{ route: LORE | RECOMMENDATION | HARDWARE | GENERAL_CHAT, confidence: float }`
-- [ ] LLM: GPT-4o-mini or `claude-haiku-4-5`
-- [ ] Fallback to `GENERAL_CHAT` for unclassified queries
-- [ ] Confidence threshold: if < 0.7, prompt user for clarification before routing
-- [ ] Initially hardcoded to route only to Lore Keeper; expand as agents are added
-- [ ] 30+ labeled routing unit tests, target >= 90% classification accuracy
-
-**API Service (NestJS + Fastify + `@nestjs/websockets`):**
+**Router Service (NestJS + Fastify + `@nestjs/websockets` + LangChain.js):**
 - [ ] WebSocket gateway `WS /ws?session_id=<id>`: accepts `message` events, emits `response`, `chunk`, `clarification`, and `error` events
 - [ ] Session/conversation memory: window buffer per `session_id`, keyed at connection time
+- [ ] Zero-shot JSON intent classification: `{ route: LORE | RECOMMENDATION | HARDWARE | GENERAL_CHAT, confidence: float }`
+- [ ] LLM: GPT-4o-mini or `claude-haiku-4-5`
+- [ ] Fallback to `GENERAL_CHAT` for unclassified queries
+- [ ] Confidence threshold: if < 0.7, emit `clarification` event; client must reply with a `message` event
+- [ ] Initially hardcoded to route only to Lore Keeper; expand as agents are added
+- [ ] Worker agent orchestration and dispatch (internal function calls to Lore Keeper, Recommender, Hardware Expert agents)
+- [ ] Response aggregation and relay back to CLI via WebSocket
 - [ ] `GET /health`: probes all agent retrievers, Reranker, and their DBs
 - [ ] Structured JSON logging: `session_id`, `route`, `latency_ms`, `tokens_used`
 - [ ] Rate limiting + API key auth (enforced at WebSocket handshake)
-- [ ] Docker Compose service definitions for all services
+- [ ] Docker Compose service definition
+- [ ] 30+ labeled routing unit tests, target >= 90% classification accuracy
 
 **Reranker Service (NestJS + Fastify + Cohere):**
 - [ ] `POST /rerank`: `{ query, candidates, top_k }` → `{ results: [{ text, metadata, score }] }`
@@ -81,7 +81,7 @@ A user can describe their taste in games and receive a personalized recommendati
 - [ ] System prompt: personalized curator, always includes "Why you'll like it" grounded in context
 - [ ] Tool: `vector_search_games(query, filters)` — calls `goc-retriever-recommender`
 - [ ] Tool: `fetch_current_price(game_id)` — CheapShark or Steam API
-- [ ] Wire Router Agent to route `RECOMMENDATION` queries to this agent
+- [ ] Wire Router Service to route `RECOMMENDATION` queries to this agent
 
 ---
 
@@ -101,7 +101,7 @@ A user can describe their PC specs and ask whether they can run a specific game.
 - [ ] Tool: `check_sys_reqs(game_name)` — calls `goc-retriever-hardware` with `doc_type='sys_reqs'`
 - [ ] Tool: `compare_hardware(user_component, required_component)` — logic tool using benchmark hierarchy
 - [ ] Structured output validation: response must include a verdict field
-- [ ] Wire Router Agent to route `HARDWARE` queries to this agent
+- [ ] Wire Router Service to route `HARDWARE` queries to this agent
 
 ---
 
@@ -129,7 +129,7 @@ All three agents are grounded, self-correcting, and evaluated against labeled te
 
 Ideas that are not on the active roadmap but worth tracking.
 
-- **Streaming responses:** Stream generation tokens via `chunk` WebSocket events from the API Service to the CLI for lower perceived latency on long GPT-4o answers
+- **Streaming responses:** Stream generation tokens via `chunk` WebSocket events from the Router Service to the CLI for lower perceived latency on long GPT-4o answers
 - **Graph-based lore retrieval:** Model character/faction relationships as a graph for multi-hop queries ("Who are all the factions that serve Malenia?")
 - **`fetch_user_library` tool:** Integrate with Steam API to avoid recommending games the user already owns
 - **Multi-user production deployment:** Redis-backed session memory, PgBouncer connection pooling per retriever DB

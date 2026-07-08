@@ -103,15 +103,20 @@ Each worker agent (Lore Keeper, Gameplay Recommender, Hardware Expert) is a self
 
 ---
 
-## 6. API Gateway
+## 6. Router Service (Gateway + Orchestration)
 
-**Stack:** NestJS + Fastify adapter + `@nestjs/websockets` (socket.io gateway)
+**Stack:** NestJS + Fastify adapter + `@nestjs/websockets` (socket.io gateway) + LangChain.js
 
-The API Service is the single entry point for all clients. NestJS provides the structured, DI-based service layer consistent with the rest of the backend. The Fastify adapter handles HTTP; a `@nestjs/websockets` gateway (socket.io) handles the real-time chat channel.
+The Router Service is the single entry point for all clients. It owns three critical responsibilities:
+1. **WebSocket gateway:** Persistent chat connections per `session_id`
+2. **Session memory:** Window buffer of conversation history per session
+3. **Orchestration:** Intent classification + worker agent dispatch + response aggregation
+
+NestJS provides the structured, DI-based service layer consistent with the Retriever and Reranker services. The Fastify adapter handles HTTP health checks; a `@nestjs/websockets` gateway (socket.io) handles the real-time chat channel.
 
 **Why WebSockets for chat:** Chat is inherently bidirectional and session-scoped. A persistent WebSocket connection eliminates per-message HTTP overhead, enables streaming token delivery from the generation LLM without SSE plumbing, and allows the server to push clarification prompts (when router confidence < 0.7) without the client polling. Internal service calls (agent → retriever, agent → reranker) remain HTTP — they are point-to-point request/response, not streaming.
 
-**Why NestJS + Fastify over standalone Express:** Fastify delivers meaningfully better request throughput and schema validation out of the box. NestJS keeps the API Service architecturally consistent with the Retriever and Reranker services — one framework across all Node.js services.
+**Why one service instead of API Service + separate Router:** For a POC, combining the gateway and orchestration into one NestJS service eliminates unnecessary abstraction layers. Router does classification anyway; let it own the full request lifecycle. This simplification reduces operational complexity (one fewer Docker service, one fewer env file, one fewer health check) without sacrificing testability or future extensibility. If independent scaling or multiple clients are needed later, the service boundary is clean and extraction is straightforward.
 
 **Endpoints:**
 - `WS /ws?session_id=<id>` — persistent WebSocket connection; session_id passed as a query param at connect time
@@ -127,18 +132,18 @@ The API Service is the single entry point for all clients. NestJS provides the s
 | Server → Client | `clarification` | `{ message: string }` — when router confidence < 0.7 |
 | Server → Client | `error` | `{ message: string }` |
 
-The Router Agent is an internal module within the API Service in phase 1, not a separate HTTP service. It may be extracted to its own service later if routing latency or isolation requirements warrant it.
+**Future architectural evolution:** If multiple clients (web UI, mobile, Discord) or independent scaling needs arise, the Router Service can be split into two services: (1) API Gateway (session + WebSocket multiplexing), and (2) Router service (pure classification + orchestration via HTTP). The boundary is clean because classification and dispatch are already decoupled internally via LangChain.js tool definitions.
 
 ---
 
 ## 7. LLM Models
 
-| Agent | Model | Rationale |
+| Component | Model | Rationale |
 |---|---|---|
-| Router Agent | GPT-4o-mini (or `claude-haiku-4-5`) | Classification only — speed and cost dominate. Every user message hits this. |
-| Lore Keeper | GPT-4o | Dense, inter-related narrative context requires 128K context + strong long-form reasoning. Cost justified — lore queries are not the highest-volume path. |
-| Gameplay Recommender | GPT-4o or `claude-sonnet-4-6` | Nuanced multi-criteria reasoning: genre tags, community sentiment, justification construction. Evaluate on 20+ queries before committing. |
-| Hardware Expert | GPT-4o-mini | Highly factual, structured task: compare two spec sets, output a verdict. Mini handles this well at significantly lower cost and latency. |
+| Router Service (intent classification) | GPT-4o-mini (or `claude-haiku-4-5`) | Classification only — speed and cost dominate. Every user message hits this. Used by the Router Service for zero-shot routing decisions. |
+| Lore Keeper Agent | GPT-4o | Dense, inter-related narrative context requires 128K context + strong long-form reasoning. Cost justified — lore queries are not the highest-volume path. |
+| Gameplay Recommender Agent | GPT-4o or `claude-sonnet-4-6` | Nuanced multi-criteria reasoning: genre tags, community sentiment, justification construction. Evaluate on 20+ queries before committing. |
+| Hardware Expert Agent | GPT-4o-mini | Highly factual, structured task: compare two spec sets, output a verdict. Mini handles this well at significantly lower cost and latency. |
 
 **Embedding:** `text-embedding-3-small` at 384 dims for all agents and all query embedding. One model, no divergence.
 
@@ -180,4 +185,5 @@ Remaining open choices, documented so they are not relitigated without new infor
 **Resolved decisions:**
 - **Per-agent DB vs. shared DB with namespaces:** Resolved — one Postgres+pgvector instance and one retriever service per agent. Hard isolation, independent schema and HNSW tuning, shared retriever codebase.
 - **Express vs. Fastify for API gateway:** Resolved — NestJS + Fastify adapter across all services.
-- **REST vs. WebSockets for client-facing chat:** Resolved — WebSockets (`@nestjs/websockets` + socket.io) for the CLI ↔ API Service channel. Internal service-to-service calls (agent → retriever, agent → reranker) remain HTTP REST. Rationale: persistent connection eliminates per-message overhead, enables streaming token delivery, and allows server-initiated clarification prompts.
+- **REST vs. WebSockets for client-facing chat:** Resolved — WebSockets (`@nestjs/websockets` + socket.io) for the CLI ↔ Router Service channel. Internal service-to-service calls (agent → retriever, agent → reranker) remain HTTP REST. Rationale: persistent connection eliminates per-message overhead, enables streaming token delivery, and allows server-initiated clarification prompts.
+- **Separate API Service vs. Router-as-Gateway for POC:** Resolved — Router Service owns both WebSocket gateway and orchestration (classification + worker dispatch) in a single NestJS service. Rationale: for POC simplicity, eliminates unnecessary abstraction layer (fewer Docker services, simpler deployment, one gateway). If future needs require independent scaling or multiple clients, the service boundary is clean and extraction is straightforward.

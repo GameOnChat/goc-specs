@@ -51,12 +51,11 @@ answer them.
 | OpenAI `text-embedding-3-small` embedder | Done |
 | HNSW index (`vector_ip_ops`) | Done |
 | Retriever service (`POST /retrieve`) | Done (basic — no namespace yet) |
-| Router Agent | Not started |
+| Router Service (WebSocket gateway + orchestration) | Not started |
 | Lore Keeper Agent | Not started |
 | Gameplay Recommender Agent | Not started |
 | Hardware & Tech Support Agent | Not started |
 | Reranker Service | Not started |
-| API Service (HTTP gateway) | Not started |
 | CLI Chat Client | Not started |
 
 ---
@@ -73,19 +72,14 @@ answer them.
                             │  recv: { type:"response"|"chunk"|"clarification"|"error", ... }
                             ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│                         API Service                                 │
-│    (NestJS + Fastify + @nestjs/websockets socket.io gateway)        │
-│  • WebSocket gateway: persistent chat channel per session_id        │
+│                    ROUTER SERVICE (NestJS)                          │
+│         (Fastify + @nestjs/websockets + LangChain.js)               │
+│  • WebSocket gateway (socket.io): persistent chat per session_id    │
 │  • Session/memory management (window buffer per session_id)         │
 │  • Auth (API key), rate limiting, structured logging                │
+│  • Intent classification (zero-shot, GPT-4o-mini)                   │
+│  • Worker agent orchestration and dispatch                          │
 │  • GET /health — probes all downstream services                     │
-└───────────────────────────┬─────────────────────────────────────────┘
-                            │  Internal call
-                            ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                        Router Agent                                 │
-│          (LangChain.js — zero-shot JSON classification)             │
-│  Output: { route: LORE | RECOMMENDATION | HARDWARE | GENERAL_CHAT } │
 └──────┬──────────────┬─────────────────────┬────────────────────────-┘
        │              │                     │
        ▼              ▼                     ▼
@@ -112,7 +106,7 @@ answer them.
                            ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │                      Reranker Service                               │
-│                   (Express — thin wrapper)                          │
+│                   (NestJS — thin wrapper)                           │
 │  • Cohere Rerank API (cross-encoder) — initial implementation       │
 │  • Toggleable via RERANKER_ENABLED env var                          │
 │  • Returns re-ordered candidates                                    │
@@ -165,14 +159,15 @@ answer them.
 | **Tech stack** | Node.js, `readline` or `inquirer`, `socket.io-client` |
 | **Interface** | `WS /ws?session_id=<id>` on the API Service |
 
-### 3.2 API Service
+### 3.2 Router Service
 
 | | |
 |---|---|
-| **Responsibility** | Single entry point for all clients. Exposes a WebSocket gateway (socket.io) for chat and an HTTP endpoint for health checks. Owns session/conversation memory (window buffer keyed by `session_id`). Enforces auth (API key) and rate limiting. Logs all message/response pairs with `session_id`, `route`, `latency_ms`, and `tokens_used`. |
-| **Does NOT own** | Intent classification, retrieval, generation, reranking. |
-| **Tech stack** | Node.js, NestJS, Fastify adapter, `@nestjs/websockets`, socket.io |
-| **Exposed endpoints** | `WS /ws` (chat gateway), `GET /health` |
+| **Responsibility** | Single entry point for all clients. Owns WebSocket gateway (socket.io) for persistent chat sessions. Manages session/conversation memory (window buffer keyed by `session_id`). Enforces auth (API key) and rate limiting. Performs zero-shot intent classification. Orchestrates dispatch to worker agents and aggregates responses. Logs all message/response pairs with `session_id`, `route`, `latency_ms`, and `tokens_used`. |
+| **Does NOT own** | Retrieval, generation of final answers, reranking. |
+| **Tech stack** | Node.js, NestJS, Fastify adapter, `@nestjs/websockets`, socket.io, LangChain.js |
+| **LLM** | GPT-4o-mini (fast, cheap, strong at structured JSON output for classification) |
+| **Exposed endpoints** | `WS /ws?session_id=<id>` (persistent chat), `GET /health` (probes all downstream services) |
 
 **WebSocket protocol (`WS /ws?session_id=<id>`)**
 
@@ -195,34 +190,26 @@ Server → Client  (event: "error"):
   { message: string }
 ```
 
-### 3.3 Router Agent
-
-| | |
-|---|---|
-| **Responsibility** | Zero-shot intent classification. Reads the user message and conversation history, outputs a routing decision as structured JSON. |
-| **Does NOT own** | Retrieval, generation of the final answer, session state. |
-| **Tech stack** | Node.js, LangChain.js |
-| **LLM** | GPT-4o-mini (fast, cheap, strong at structured JSON output) |
-| **Interface** | Internal module call from API Service (not a separate HTTP service in phase 1; may be extracted later) |
-
-**Routing output schema:**
+**Routing classification schema:**
 
 ```json
 { "route": "LORE" | "RECOMMENDATION" | "HARDWARE" | "GENERAL_CHAT", "confidence": 0.0–1.0 }
 ```
 
-### 3.4 Worker Agents (Lore Keeper, Gameplay Recommender, Hardware Expert)
+If `confidence < 0.7`, the Router Service emits a `clarification` event before routing.
+
+### 3.3 Worker Agents (Lore Keeper, Gameplay Recommender, Hardware Expert)
 
 Each worker agent is a self-contained LangChain.js chain. See [Section 5](#5-agent-definitions) for per-agent detail.
 
 | | |
 |---|---|
-| **Shared responsibility** | Receive a user query + conversation context, call the Retriever for relevant chunks, optionally call the Reranker, construct a prompt with context, call the generation LLM, return a structured answer. |
-| **Does NOT own** | Routing decisions, session state, embedding, vector indexing. |
+| **Shared responsibility** | Receive a user query + conversation context from Router Service, call the Retriever for relevant chunks, optionally call the Reranker, construct a prompt with context, call the generation LLM, return a structured answer. |
+| **Does NOT own** | Routing decisions, session state, WebSocket connections, embedding, vector indexing. |
 | **Tech stack** | Node.js, LangChain.js |
-| **Interface** | Internal call from API Service; calls Retriever and Reranker via HTTP |
+| **Interface** | Called internally from Router Service; calls Retriever and Reranker via HTTP |
 
-### 3.5 Shared Retriever Service
+### 3.4 Shared Retriever Service
 
 | | |
 |---|---|
@@ -231,13 +218,13 @@ Each worker agent is a self-contained LangChain.js chain. See [Section 5](#5-age
 | **Tech stack** | Node.js, NestJS, `pg` (node-postgres), OpenAI SDK, pgvector |
 | **Exposed endpoint** | `POST /retrieve` — see [Section 6](#6-shared-retriever-design) for full schema |
 
-### 3.6 Reranker Service
+### 3.5 Reranker Service
 
 | | |
 |---|---|
 | **Responsibility** | Cross-encoder reranking of retriever candidates before they are passed to the agent LLM. |
 | **Does NOT own** | Embedding, vector search, generation. |
-| **Tech stack** | Node.js, Express, Cohere SDK (initial); self-hosted `cross-encoder/ms-marco-MiniLM-L-6-v2` (future cost optimization) |
+| **Tech stack** | Node.js, NestJS, Cohere SDK (initial); self-hosted `cross-encoder/ms-marco-MiniLM-L-6-v2` (future cost optimization) |
 | **Exposed endpoint** | `POST /rerank` |
 
 **POST /rerank**
@@ -247,7 +234,7 @@ Request:  { query: string, candidates: [{ text: string, metadata: object }], top
 Response: { results: [{ text: string, metadata: object, score: number }] }
 ```
 
-### 3.7 Postgres + pgvector
+### 3.6 Postgres + pgvector
 
 | | |
 |---|---|
@@ -267,18 +254,17 @@ Step 1: User types a message in the CLI Chat Client.
         CLI sends WebSocket event "message" on existing connection (session_id: "abc123"):
         { content: "Why did Malenia fight Radahn?" }
 
-Step 2: API Service receives the request.
+Step 2: Router Service receives the request.
         - Loads conversation history for session_id "abc123" (window buffer, last N turns).
         - Appends the new message to history.
-        - Forwards message + history to the Router Agent.
+        - Classifies intent using LangChain.js + GPT-4o-mini.
 
-Step 3: Router Agent classifies intent.
+Step 3: Router Service classifies intent.
         - Builds prompt: "Route the following gaming query..." + user message.
         - Calls GPT-4o-mini.
         - Receives: { "route": "LORE", "confidence": 0.97 }
-        - Returns route to API Service.
 
-Step 4: API Service dispatches to the Lore Keeper Agent.
+Step 4: Router Service dispatches to the Lore Keeper Agent.
         - Passes: { query, conversation_history, route: "LORE" }
 
 Step 5: Lore Keeper Agent — Query Expansion (optional, Phase 3).
@@ -313,9 +299,9 @@ Step 10: Lore Keeper Agent builds the final prompt.
 Step 11: Lore Keeper Agent calls GPT-4o (large context, strong narrative reasoning).
          Receives the generated answer.
 
-Step 12: Agent returns { response, sources } to the API Service.
+Step 12: Lore Keeper Agent returns { response, sources } to the Router Service.
 
-Step 13: API Service appends the assistant turn to session history.
+Step 13: Router Service appends the assistant turn to session history.
          Emits WebSocket event "response" to the client:
          { content: "...", agent_used: "LORE", sources: [...] }
 
@@ -673,9 +659,9 @@ benefit at this scale).
 
 ```
 CLI Chat Client
-  ⇄ WS /ws?session_id=<id> ⇄ API Service (WebSocket gateway)
-      → [internal] Router Agent
-      → [internal] Worker Agent
+  ⇄ WS /ws?session_id=<id> ⇄ Router Service (WebSocket gateway)
+      → [internal] Router classification (LangChain.js)
+      → [internal] Worker Agent (Lore Keeper / Recommender / Hardware Expert)
           → POST /retrieve → Retriever Service
               → POST /rerank → Reranker Service (when RERANKER_ENABLED=true)
           ← reranked chunks
@@ -705,7 +691,7 @@ CLI Chat Client
 
 ### Health checks
 
-The API Service `GET /health` probes all downstream services:
+The Router Service `GET /health` probes all downstream services:
 - `GET /health` on the Retriever Service
 - `GET /health` on the Reranker Service (when deployed)
 - Postgres connectivity check (SELECT 1)
