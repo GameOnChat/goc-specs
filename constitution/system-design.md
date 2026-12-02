@@ -13,7 +13,7 @@
 3. [Services and Boundaries](#3-services-and-boundaries)
 4. [Data Flow](#4-data-flow)
 5. [Agent Definitions](#5-agent-definitions)
-6. [Shared Retriever Design](#6-shared-retriever-design)
+6. [Per-Agent Retriever Design](#6-per-agent-retriever-design)
 7. [Data Model](#7-data-model)
 8. [Technology Choices](#8-technology-choices)
 9. [Inter-Service Communication](#9-inter-service-communication)
@@ -48,14 +48,14 @@ answer them.
 | Postgres + pgvector (Docker) | Done |
 | Fandom MediaWiki crawler | Done |
 | LlamaIndex SentenceSplitter chunker | Done |
-| OpenAI `text-embedding-3-small` embedder | Done |
+| OpenAI `text-embedding-3-small` embedder (`384` dims) | Done |
 | HNSW index (`vector_ip_ops`) | Done |
-| Retriever service (`POST /retrieve`) | Done (basic — no namespace yet) |
-| Router Service (WebSocket gateway + orchestration) | Not started |
-| Lore Keeper Agent | Not started |
-| Gameplay Recommender Agent | Not started |
-| Hardware & Tech Support Agent | Not started |
-| Reranker Service | Not started |
+| Retriever service (`POST /retrieve`) | Done (basic — single DB, `game_id` filter only; `filters.universe` & per-agent deployment in M1) |
+| Router Service (`goc-router-agent` — WebSocket gateway + orchestration) | Not started |
+| Lore Keeper Agent (`goc-lore-agent`) | Not started |
+| Gameplay Recommender Agent (`goc-recommender-agent`) | Not started |
+| Hardware & Tech Support Agent (`goc-hardware-agent`) | Not started |
+| Reranker Service (`goc-reranker`) | Not started |
 | CLI Chat Client | Not started |
 
 ---
@@ -63,75 +63,59 @@ answer them.
 ## 2. Architecture Diagram
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                          CLI Chat Client                            │
-│              (Node.js, readline/inquirer, session_id)               │
-└───────────────────────────┬─────────────────────────────────────────┘
-                            │  WS /ws?session_id=<id>
-                            │  send: { type:"message", content }
-                            │  recv: { type:"response"|"chunk"|"clarification"|"error", ... }
-                            ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                    ROUTER SERVICE (NestJS)                          │
-│         (Fastify + @nestjs/websockets + LangChain.js)               │
-│  • WebSocket gateway (socket.io): persistent chat per session_id    │
-│  • Session/memory management (window buffer per session_id)         │
-│  • Auth (API key), rate limiting, structured logging                │
-│  • Intent classification (zero-shot, GPT-4o-mini)                   │
-│  • Worker agent orchestration and dispatch                          │
-│  • GET /health — probes all downstream services                     │
-└──────┬──────────────┬─────────────────────┬────────────────────────-┘
-       │              │                     │
-       ▼              ▼                     ▼
-┌──────────┐  ┌──────────────┐  ┌──────────────────────────┐
-│  Lore    │  │  Gameplay    │  │  Hardware & Tech Support  │
-│  Keeper  │  │  Recommender │  │  Expert                   │
-│  Agent   │  │  Agent       │  │  Agent                    │
-│(LangChain│  │ (LangChain   │  │ (LangChain.js)            │
-│  .js)    │  │   .js)       │  │                           │
-└────┬─────┘  └──────┬───────┘  └─────────────┬─────────────┘
-     │               │                        │
-     └───────────────┴────────────────────────┘
-                            │  POST /retrieve { query, namespace, filters, top_k }
-                            ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                    Shared Retriever Service                         │
-│                  (NestJS — goc-rag-retriever)                       │
-│  • Embeds query via OpenAI text-embedding-3-small (1536 dims)       │
-│  • pgvector HNSW similarity search (inner product <#>)              │
-│  • Filters by agent_namespace + metadata                            │
-│  • Returns: [{ text, metadata, score }]                             │
-└──────────────────────────┬──────────────────────────────────────────┘
-                           │  POST /rerank { query, candidates, top_k }
-                           ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                      Reranker Service                               │
-│                   (NestJS — thin wrapper)                           │
-│  • Cohere Rerank API (cross-encoder) — initial implementation       │
-│  • Toggleable via RERANKER_ENABLED env var                          │
-│  • Returns re-ordered candidates                                    │
-└──────────────────────────┬──────────────────────────────────────────┘
-                           │  Reranked context
-                           ▼
-                    [back to Agent LLM]
-                           │  OpenAI API
-                           ▼
-                  ┌─────────────────┐
-                  │   OpenAI API    │
-                  │ GPT-4o / 4o-mini│
-                  └─────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│                            CLI Chat Client                              │
+│                (Node.js, readline/inquirer, session_id)                 │
+└──────────────────────────────┬──────────────────────────────────────────┘
+                               │  WS /ws?session_id=<id>
+                               │  send: { type:"message", content }
+                               │  recv: { type:"response"|"chunk"|"clarification"|"error", ... }
+                               ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                   ROUTER SERVICE — goc-router-agent :3000               │
+│            (NestJS + Fastify + @nestjs/websockets + LangChain.js)       │
+│  • WebSocket gateway (socket.io): persistent chat per session_id        │
+│  • Session/memory management (window buffer per session_id)             │
+│  • Auth (API key), rate limiting, structured logging                    │
+│  • Intent classification (zero-shot, GPT-4o-mini)                       │
+│  • HTTP/1.1 REST dispatch (POST /chat) to standalone worker agents      │
+│  • GET /health — probes worker agents, retrievers, reranker, and DBs    │
+└─────────┬──────────────────────────┬──────────────────────────┬─────────┘
+          │ HTTP POST /chat          │ HTTP POST /chat          │ HTTP POST /chat
+          ▼                          ▼                          ▼
+┌─────────────────────┐  ┌─────────────────────────┐  ┌─────────────────────────┐
+│   goc-lore-agent    │  │  goc-recommender-agent  │  │   goc-hardware-agent    │
+│       :3011         │  │          :3012          │  │          :3013          │
+│ (NestJS + Fastify   │  │   (NestJS + Fastify     │  │   (NestJS + Fastify     │
+│  + LangChain.js)    │  │    + LangChain.js)      │  │    + LangChain.js)      │
+│ POST /chat, /health │  │  POST /chat, /health    │  │  POST /chat, /health    │
+└─────────┬───────────┘  └────────────┬────────────┘  └────────────┬────────────┘
+          │                           │                            │
+          │ POST /retrieve            │ POST /retrieve             │ POST /retrieve
+          ▼                           ▼                            ▼
+┌─────────────────────┐  ┌─────────────────────────┐  ┌─────────────────────────┐
+│ goc-retriever-lore  │  │goc-retriever-recommender│  │ goc-retriever-hardware  │
+│       :3001         │  │          :3002          │  │          :3003          │
+│  (goc-rag-retriever │  │   (goc-rag-retriever    │  │   (goc-rag-retriever    │
+│   384 dims, pgvector│  │    384 dims, pgvector   │  │    384 dims, pgvector   │
+│   HNSW <#>)         │  │    HNSW <#>)            │  │    HNSW <#>)            │
+└─────────┬───────────┘  └────────────┬────────────┘  └────────────┬────────────┘
+          │ TCP                       │ TCP                        │ TCP
+          ▼                           ▼                            ▼
+┌─────────────────────┐  ┌─────────────────────────┐  ┌─────────────────────────┐
+│    goc-db-lore      │  │   goc-db-recommender    │  │    goc-db-hardware      │
+│       :5432         │  │          :5433          │  │          :5434          │
+│ Postgres 16+pgvector│  │  Postgres 16+pgvector   │  │  Postgres 16+pgvector   │
+│  VECTOR(384)        │  │  VECTOR(384)            │  │  VECTOR(384)            │
+└─────────────────────┘  └─────────────────────────┘  └─────────────────────────┘
 
-─────────────────────────── DATA STORES ─────────────────────────────
+  Worker Agents also call (over HTTP/1.1 REST):
+    • goc-reranker :3020 — POST /rerank { query, candidates, top_k } (Cohere, toggleable via RERANKER_ENABLED)
+    • OpenAI / Anthropic LLM APIs — GPT-4o / GPT-4o-mini / claude-sonnet-4-6
 
-┌─────────────────────────────────────────────────────────────────────┐
-│                  Postgres + pgvector (Docker)                       │
-│  t_games | t_fandom_documents | t_fandom_document_chunks            │
-│  + future: t_game_metadata | t_sys_requirements                     │
-└─────────────────────────────────────────────────────────────────────┘
+──────────────────── OFFLINE INGESTION PIPELINE ─────────────────────────
 
-──────────────────── OFFLINE INGESTION PIPELINE ─────────────────────
-
-  CSV/API/Wiki sources
+  CSV/API/Wiki sources  (targeted to per-agent DB via POSTGRES_* / DATABASE_URL)
        │
        ▼
   load-initial-games.js   (upserts t_games)
@@ -143,7 +127,7 @@ answer them.
   document-chunker.js     (LlamaIndex SentenceSplitter → t_fandom_document_chunks)
        │
        ▼
-  embedder.js             (OpenAI text-embedding-3-small → chunk.embedding)
+  embedder.js             (OpenAI text-embedding-3-small, 384 dims → chunk.embedding)
 ```
 
 ---
@@ -154,20 +138,20 @@ answer them.
 
 | | |
 |---|---|
-| **Responsibility** | Terminal-based UI. Opens a persistent WebSocket connection to the API Service. Sends user messages as `message` events. Displays `response`, `chunk`, `clarification`, and `error` events from the server. |
-| **Does NOT own** | Routing, retrieval, generation, session state (session_id is sent at connect time; state lives in the API Service). |
+| **Responsibility** | Terminal-based UI. Opens a persistent WebSocket connection to the Router Service. Sends user messages as `message` events. Displays `response`, `chunk`, `clarification`, and `error` events from the server. |
+| **Does NOT own** | Routing, retrieval, generation, session state (`session_id` is sent at connect time; state lives in the Router Service). |
 | **Tech stack** | Node.js, `readline` or `inquirer`, `socket.io-client` |
-| **Interface** | `WS /ws?session_id=<id>` on the API Service |
+| **Interface** | `WS /ws?session_id=<id>` on the Router Service (`goc-router-agent:3000`) |
 
-### 3.2 Router Service
+### 3.2 Router Service (`goc-router-agent`, port `3000`)
 
 | | |
 |---|---|
-| **Responsibility** | Single entry point for all clients. Owns WebSocket gateway (socket.io) for persistent chat sessions. Manages session/conversation memory (window buffer keyed by `session_id`). Enforces auth (API key) and rate limiting. Performs zero-shot intent classification. Orchestrates dispatch to worker agents and aggregates responses. Logs all message/response pairs with `session_id`, `route`, `latency_ms`, and `tokens_used`. |
+| **Responsibility** | Single entry point for all clients. Owns WebSocket gateway (socket.io) for persistent chat sessions. Manages session/conversation memory (window buffer keyed by `session_id`). Enforces auth (API key) and rate limiting. Performs zero-shot intent classification. Dispatches queries over HTTP/1.1 REST (`POST /chat`) to standalone worker agent microservices and aggregates responses. Logs all message/response pairs with `session_id`, `route`, `latency_ms`, and `tokens_used`. |
 | **Does NOT own** | Retrieval, generation of final answers, reranking. |
 | **Tech stack** | Node.js, NestJS, Fastify adapter, `@nestjs/websockets`, socket.io, LangChain.js |
-| **LLM** | GPT-4o-mini (fast, cheap, strong at structured JSON output for classification) |
-| **Exposed endpoints** | `WS /ws?session_id=<id>` (persistent chat), `GET /health` (probes all downstream services) |
+| **LLM** | GPT-4o-mini (or `claude-haiku-4-5`) — fast, cheap, strong at structured JSON output for classification |
+| **Exposed endpoints** | `WS /ws?session_id=<id>` (persistent chat), `GET /health` (probes worker agents, agent retrievers, Reranker, and their DBs) |
 
 **WebSocket protocol (`WS /ws?session_id=<id>`)**
 
@@ -198,34 +182,42 @@ Server → Client  (event: "error"):
 
 If `confidence < 0.7`, the Router Service emits a `clarification` event before routing.
 
-### 3.3 Worker Agents (Lore Keeper, Gameplay Recommender, Hardware Expert)
+### 3.3 Worker Agents (`goc-lore-agent :3011`, `goc-recommender-agent :3012`, `goc-hardware-agent :3013`)
 
-Each worker agent is a self-contained LangChain.js chain. See [Section 5](#5-agent-definitions) for per-agent detail.
-
-| | |
-|---|---|
-| **Shared responsibility** | Receive a user query + conversation context from Router Service, call the Retriever for relevant chunks, optionally call the Reranker, construct a prompt with context, call the generation LLM, return a structured answer. |
-| **Does NOT own** | Routing decisions, session state, WebSocket connections, embedding, vector indexing. |
-| **Tech stack** | Node.js, LangChain.js |
-| **Interface** | Called internally from Router Service; calls Retriever and Reranker via HTTP |
-
-### 3.4 Shared Retriever Service
+Each specialist worker agent lives in its own repository and runs as a **standalone NestJS + Fastify HTTP microservice** wrapping a self-contained LangChain.js agent. See [Section 5](#5-agent-definitions) for per-agent detail.
 
 | | |
 |---|---|
-| **Responsibility** | One deployed service handling all retrieval. Embeds queries, executes pgvector similarity search, scopes results by `agent_namespace` and metadata filters. |
+| **Shared responsibility** | Expose `POST /chat` and `GET /health`. Receive a user message + optional `session_id` and `conversation_history` over HTTP/1.1 REST from the Router Service (or directly in standalone dev/testing), call its dedicated per-agent Retriever for relevant chunks, optionally call the Reranker, construct a grounded prompt with context, call the generation LLM, and return a structured JSON answer. |
+| **Does NOT own** | Routing decisions, persistent session state, WebSocket connections, embedding, vector indexing. |
+| **Tech stack** | Node.js, NestJS, Fastify adapter, LangChain.js |
+| **Exposed endpoints** | `POST /chat`, `GET /health` |
+| **Interface** | Called by Router Service over HTTP/1.1 REST (`POST /chat`); calls its dedicated Retriever (`POST /retrieve`) and Reranker (`POST /rerank`) via HTTP |
+
+**POST /chat (standard worker agent contract):**
+
+```
+Request:  { message: string, session_id?: string, conversation_history?: Array<{ role: string, content: string }> }
+Response: { content: string, sources?: ChunkResult[] }
+```
+
+### 3.4 Per-Agent Retriever Services (`goc-retriever-lore :3001`, `goc-retriever-recommender :3002`, `goc-retriever-hardware :3003`)
+
+| | |
+|---|---|
+| **Responsibility** | Dedicated per-agent retrieval instances deployed from the shared `goc-rag-retriever` codebase, each configured via env vars (`POSTGRES_*` or `DATABASE_URL`, `EMBEDDING_DIMENSIONS=384`) pointing to its own Postgres+pgvector database. Embeds queries at `384` dims, executes pgvector HNSW inner-product similarity search, and applies optional metadata/domain filters (`game_id`, `filters.universe`, etc.). No `agent_namespace` column or request field is needed — the database itself is the isolation boundary. |
 | **Does NOT own** | Reranking, generation, routing, ingestion. |
-| **Tech stack** | Node.js, NestJS, `pg` (node-postgres), OpenAI SDK, pgvector |
-| **Exposed endpoint** | `POST /retrieve` — see [Section 6](#6-shared-retriever-design) for full schema |
+| **Tech stack** | Node.js, NestJS, `pg` (node-postgres), OpenAI SDK, pgvector, Opossum, p-retry |
+| **Exposed endpoints** | `POST /retrieve` — see [Section 6](#6-per-agent-retriever-design) for full schema; `GET /health` |
 
-### 3.5 Reranker Service
+### 3.5 Reranker Service (`goc-reranker`, port `3020`)
 
 | | |
 |---|---|
 | **Responsibility** | Cross-encoder reranking of retriever candidates before they are passed to the agent LLM. |
 | **Does NOT own** | Embedding, vector search, generation. |
-| **Tech stack** | Node.js, NestJS, Cohere SDK (initial); self-hosted `cross-encoder/ms-marco-MiniLM-L-6-v2` (future cost optimization) |
-| **Exposed endpoint** | `POST /rerank` |
+| **Tech stack** | Node.js, NestJS, Fastify adapter, Cohere SDK (initial); self-hosted `cross-encoder/ms-marco-MiniLM-L-6-v2` (future cost optimization) |
+| **Exposed endpoints** | `POST /rerank`, `GET /health` |
 
 **POST /rerank**
 
@@ -234,14 +226,14 @@ Request:  { query: string, candidates: [{ text: string, metadata: object }], top
 Response: { results: [{ text: string, metadata: object, score: number }] }
 ```
 
-### 3.6 Postgres + pgvector
+### 3.6 Per-Agent Postgres + pgvector Databases (`goc-db-lore :5432`, `goc-db-recommender :5433`, `goc-db-hardware :5434`)
 
 | | |
 |---|---|
-| **Responsibility** | Persistent storage for all knowledge base data and vector embeddings. |
+| **Responsibility** | Isolated persistent storage for each agent's knowledge base data and `VECTOR(384)` embeddings. One Docker Postgres+pgvector instance per agent enables hard data isolation, independent schema evolution, and independent HNSW tuning. |
 | **Does NOT own** | Application logic, routing, generation. |
 | **Tech stack** | PostgreSQL 16, pgvector extension, Docker (`pgvector/pgvector:pg16`) |
-| **Interface** | Direct TCP connections from Retriever Service and ingestion scripts only. No other service connects to the DB directly. |
+| **Interface** | Direct TCP connections from its paired Retriever Service and offline ingestion scripts only. No other service connects to a DB directly. |
 
 ---
 
@@ -254,7 +246,7 @@ Step 1: User types a message in the CLI Chat Client.
         CLI sends WebSocket event "message" on existing connection (session_id: "abc123"):
         { content: "Why did Malenia fight Radahn?" }
 
-Step 2: Router Service receives the request.
+Step 2: Router Service (goc-router-agent:3000) receives the request.
         - Loads conversation history for session_id "abc123" (window buffer, last N turns).
         - Appends the new message to history.
         - Classifies intent using LangChain.js + GPT-4o-mini.
@@ -264,30 +256,34 @@ Step 3: Router Service classifies intent.
         - Calls GPT-4o-mini.
         - Receives: { "route": "LORE", "confidence": 0.97 }
 
-Step 4: Router Service dispatches to the Lore Keeper Agent.
-        - Passes: { query, conversation_history, route: "LORE" }
+Step 4: Router Service dispatches to the Lore Keeper Agent over HTTP/1.1 REST.
+        POST http://goc-lore-agent:3011/chat {
+          message: "Why did Malenia fight Radahn?",
+          session_id: "abc123",
+          conversation_history: [...]
+        }
 
-Step 5: Lore Keeper Agent — Query Expansion (optional, Phase 3).
+Step 5: Lore Keeper Agent — Query Expansion (optional, Milestone 5).
         - Rewrites query for better semantic matching:
-          "Malenia Radahn battle Scarlet Rot Elden Ring lore" 
+          "Malenia Radahn battle Scarlet Rot Elden Ring lore"
 
-Step 6: Lore Keeper Agent calls the Shared Retriever.
-        POST /retrieve {
+Step 6: Lore Keeper Agent calls its dedicated Retriever (goc-retriever-lore:3001).
+        POST http://goc-retriever-lore:3001/retrieve {
           query: "Why did Malenia fight Radahn in Elden Ring?",
-          namespace: "lore",
           filters: { universe: "Elden Ring" },
           top_k: 20
         }
 
-Step 7: Retriever embeds the query via OpenAI text-embedding-3-small (1536 dims).
-        Executes pgvector HNSW search scoped to namespace="lore" and game_id for Elden Ring.
+Step 7: goc-retriever-lore embeds the query via OpenAI text-embedding-3-small (384 dims).
+        Executes pgvector HNSW search against goc-db-lore, filtering t_games.title
+        case-insensitively (ILIKE) on filters.universe ("Elden Ring").
         Returns top 20 chunks ranked by inner product similarity score.
 
-Step 8: Retriever returns chunks to the Lore Keeper Agent.
+Step 8: goc-retriever-lore returns chunks to the Lore Keeper Agent.
         [{ text: "Malenia, Blade of Miquella...", metadata: {...}, score: 0.91 }, ...]
 
-Step 9: Lore Keeper Agent calls the Reranker Service (when RERANKER_ENABLED=true).
-        POST /rerank { query: "...", candidates: [...20 chunks...], top_k: 5 }
+Step 9: Lore Keeper Agent calls the Reranker Service (goc-reranker:3020, when RERANKER_ENABLED=true).
+        POST http://goc-reranker:3020/rerank { query: "...", candidates: [...20 chunks...], top_k: 5 }
         Cohere cross-encoder re-scores and re-orders. Returns top 5 most relevant chunks.
 
 Step 10: Lore Keeper Agent builds the final prompt.
@@ -299,7 +295,8 @@ Step 10: Lore Keeper Agent builds the final prompt.
 Step 11: Lore Keeper Agent calls GPT-4o (large context, strong narrative reasoning).
          Receives the generated answer.
 
-Step 12: Lore Keeper Agent returns { response, sources } to the Router Service.
+Step 12: Lore Keeper Agent returns HTTP 200 { content, sources } from POST /chat
+         to the Router Service.
 
 Step 13: Router Service appends the assistant turn to session history.
          Emits WebSocket event "response" to the client:
@@ -323,11 +320,13 @@ Step 14: CLI receives the "response" event and displays it with "[Lore Keeper]" 
 
 ## 5. Agent Definitions
 
-### 5.1 Lore Keeper
+### 5.1 Lore Keeper (`goc-lore-agent`, port `3011`)
 
 **Purpose:** Deep-dive historian for specific game universes. Answers lore questions like "Why did
 Malenia fight Radahn?" or "What is the relationship between Sauron and the Nazgul?" Sourced
 exclusively from Fandom wiki data and in-game text.
+
+**Service:** Standalone NestJS + Fastify HTTP microservice exposing `POST /chat` and `GET /health`.
 
 **LLM model:** GPT-4o
 
@@ -344,28 +343,30 @@ present in the context. If the answer is not in the context, say so explicitly."
 
 | Tool | Description |
 |---|---|
-| `search_lore_database(universe, query)` | Calls `POST /retrieve` with `namespace="lore"` and `filters.universe`. Returns reranked chunks. |
-| `summarize_timeline_events(character_name)` | Retrieves all chunks mentioning the character, calls LLM to synthesize a chronological history. |
+| `search_lore_database(universe, query)` | Calls `goc-retriever-lore` (`POST /retrieve`) with `filters: { universe }`. Returns retrieved (and optionally reranked) chunks. |
+| `summarize_timeline_events(character_name, universe?)` | In Milestone 1, uses semantic retrieval via `goc-retriever-lore` (`POST /retrieve`) with a higher `top_k` (e.g., `20`, max `50`) and optional `filters.universe`, then calls the LLM to synthesize a chronological history. Full keyword/hybrid recall (`tsvector` + pgvector) is deferred to Milestone 5. |
 
 **Data sources:**
-- `t_fandom_document_chunks` scoped to `agent_namespace = 'lore'`
-- Metadata: `universe` (game title), `doc_type` (character, faction, item, dialogue, timeline), `source` (wiki page URL)
+- `goc-db-lore` (`t_games`, `t_fandom_documents`, `t_fandom_document_chunks`) — isolated at the database level via `goc-retriever-lore` (`:3001`)
+- Metadata: `universe` (matched against `t_games.title`), `doc_type` (character, faction, item, dialogue, timeline), `source` (wiki page URL)
 
-**Routing trigger:** `LORE` (from Router Agent)
+**Routing trigger:** `LORE` (dispatched by Router Service via `POST http://goc-lore-agent:3011/chat`)
 
 ---
 
-### 5.2 Gameplay Recommender
+### 5.2 Gameplay Recommender (`goc-recommender-agent`, port `3012`)
 
 **Purpose:** Highly knowledgeable game curator. Answers nuanced taste queries like "I want a game
 like Dark Souls but with a sci-fi setting and base building." Provides a "Why you'll like it"
 justification grounded in retrieved review data and metadata.
 
+**Service:** Standalone NestJS + Fastify HTTP microservice exposing `POST /chat` and `GET /health`.
+
 **LLM model:** GPT-4o or `claude-sonnet-4-6`
 
 **Rationale:** Recommendation requires nuanced multi-dimensional reasoning: matching genre tags,
 interpreting community sentiment, and constructing a compelling narrative justification. High
-reasoning capability is required. Either GPT-4o or Claude Sonnet 4.6 (claude-sonnet-4-6[1m]) are
+reasoning capability is required. Either GPT-4o or Claude Sonnet 4.6 (`claude-sonnet-4-6`) are
 valid choices; the final selection should be made after comparative evaluation on 20+ recommendation
 queries. Both have strong instruction-following and large context windows.
 
@@ -377,24 +378,25 @@ Always include a 'Why you'll like it' section grounded in the retrieved context.
 
 | Tool | Description |
 |---|---|
-| `vector_search_games(query, filters)` | Calls `POST /retrieve` with `namespace="recommender"` and optional filters (genre, tags, release_year). |
+| `vector_search_games(query, filters)` | Calls `goc-retriever-recommender` (`POST /retrieve`) with optional metadata filters (genre, tags, release_year). |
 | `fetch_current_price(game_id)` | Hits CheapShark API or Steam API for live pricing data. |
 | `fetch_user_library(user_id)` | (Future) Looks up games the user owns to avoid re-recommending them. |
 
 **Data sources:**
-- `t_fandom_document_chunks` scoped to `agent_namespace = 'recommender'`
-- Future: `t_game_metadata` table with title, genre, tags, developer, release year, platform
+- `goc-db-recommender` (`t_fandom_document_chunks` + `t_game_metadata`) — isolated at the database level via `goc-retriever-recommender` (`:3002`)
 - Metadata: `genre`, `tags`, `release_year`, `sentiment_score`, `platform`
 
-**Routing trigger:** `RECOMMENDATION` (from Router Agent)
+**Routing trigger:** `RECOMMENDATION` (dispatched by Router Service via `POST http://goc-recommender-agent:3012/chat`)
 
 ---
 
-### 5.3 Hardware and Tech Support Expert
+### 5.3 Hardware and Tech Support Expert (`goc-hardware-agent`, port `3013`)
 
 **Purpose:** Analyzes a user's PC specifications against game requirements. Provides a clear verdict
 (Can Run / Cannot Run / Borderline) plus graphical settings recommendations. Sources data from
 PCGamingWiki and benchmark hierarchy tables.
+
+**Service:** Standalone NestJS + Fastify HTTP microservice exposing `POST /chat` and `GET /health`.
 
 **LLM model:** GPT-4o-mini
 
@@ -411,23 +413,23 @@ a clear verdict: Can Run / Cannot Run / Borderline. Include recommended graphica
 
 | Tool | Description |
 |---|---|
-| `check_sys_reqs(game_name)` | Calls `POST /retrieve` with `namespace="hardware"` and `filters.doc_type="sys_reqs"`. |
+| `check_sys_reqs(game_name)` | Calls `goc-retriever-hardware` (`POST /retrieve`) with `filters: { doc_type: "sys_reqs" }`. |
 | `compare_hardware(user_component, required_component)` | Logic tool: compares a user's component against a minimum/recommended spec using the benchmark hierarchy. |
 
 **Data sources:**
-- `t_fandom_document_chunks` scoped to `agent_namespace = 'hardware'`
-- Future: `t_sys_requirements` structured table (game_id, min_cpu, min_gpu, min_ram_gb, rec_cpu, rec_gpu, rec_ram_gb)
+- `goc-db-hardware` (`t_fandom_document_chunks` + `t_sys_requirements`) — isolated at the database level via `goc-retriever-hardware` (`:3003`)
 - PCGamingWiki known bugs and optimal settings pages
 - GPU/CPU benchmark hierarchy data
 
-**Routing trigger:** `HARDWARE` (from Router Agent)
+**Routing trigger:** `HARDWARE` (dispatched by Router Service via `POST http://goc-hardware-agent:3013/chat`)
 
 ---
 
-### 5.4 Router Agent (Orchestrator)
+### 5.4 Router Agent (Orchestrator — inside `goc-router-agent`, port `3000`)
 
 **Purpose:** Traffic director. Reads the user message and outputs a routing decision. This is the
-only agent the user's message touches before being forwarded to a specialist.
+only agent the user's message touches before being dispatched over HTTP (`POST /chat`) to a
+specialist microservice.
 
 **LLM model:** GPT-4o-mini (or `claude-haiku-4-5` as an alternative)
 
@@ -444,7 +446,7 @@ structured JSON output with zero-shot prompting.
 }
 ```
 
-If `confidence < 0.7`, the API Service should prompt the user for clarification before routing.
+If `confidence < 0.7`, the Router Service emits a `clarification` event to prompt the user before routing.
 
 **Routing logic (zero-shot prompt core):**
 
@@ -461,19 +463,31 @@ GENERAL_CHAT: anything else (greetings, meta questions, out-of-scope queries).
 
 ---
 
-## 6. Shared Retriever Design
+## 6. Per-Agent Retriever Design
 
-**Architecture decision: one retriever codebase, one deployed service, with `agent_namespace` column
-and metadata filtering for per-agent scoping.**
+**Architecture decision: shared `goc-rag-retriever` NestJS codebase deployed as one retriever
+service + one Postgres+pgvector database per agent, configured via env vars (`POSTGRES_*` or
+`DATABASE_URL`).**
+
+| Retriever Service | Port | Database | DB Port | Agent |
+|---|---|---|---|---|
+| `goc-retriever-lore` | `3001` | `goc-db-lore` | `5432` | `goc-lore-agent` (`:3011`) |
+| `goc-retriever-recommender` | `3002` | `goc-db-recommender` | `5433` | `goc-recommender-agent` (`:3012`) |
+| `goc-retriever-hardware` | `3003` | `goc-db-hardware` | `5434` | `goc-hardware-agent` (`:3013`) |
 
 ### Rationale
 
-1. Retrieval logic is identical across all agents — only which rows are searched differs.
-2. Namespace isolation is a DB-level concern: an `agent_namespace` column + metadata filter is sufficient.
-3. Separate retriever deployments per agent multiply Docker containers, env files, and health checks
-   for zero architectural benefit.
-4. The Reranker Service slots cleanly between the shared retriever output and each agent's LLM.
-5. All agents use `text-embedding-3-small` at 1536 dims — no model divergence to justify separate services.
+1. **Hard isolation at the database boundary:** No `agent_namespace` DB column or `namespace`
+   request field is needed. No filter bug can leak one agent's documents into another agent's results.
+2. **Single shared codebase:** All three retriever services run the exact same `goc-rag-retriever`
+   NestJS codebase — only env vars (`POSTGRES_*` / `DATABASE_URL`, `PORT`, `EMBEDDING_DIMENSIONS=384`)
+   differ per instance.
+3. **Independent evolution:** Schemas, ingestion cadences, and HNSW tuning parameters can evolve
+   independently per agent without impacting other agents.
+4. **Clean Reranker composition:** `goc-reranker` (`:3020`) slots cleanly between each agent's
+   retriever call and generation LLM.
+5. **Uniform embeddings:** All agents standardize on `text-embedding-3-small` at `384` dims
+   (`EMBEDDING_DIMENSIONS=384`) for M0–M4 (upgrading to `1536` dims is tracked in the Icebox).
 
 ### POST /retrieve — Request/Response Schema
 
@@ -482,21 +496,20 @@ and metadata filtering for per-agent scoping.**
 ```json
 {
   "query": "Why did Malenia fight Radahn?",
-  "namespace": "lore",
+  "top_k": 20,
+  "game_id": 2,
   "filters": {
-    "universe": "Elden Ring",
-    "doc_type": "character"
-  },
-  "top_k": 20
+    "universe": "Elden Ring"
+  }
 }
 ```
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `query` | string | Yes | The natural-language query to embed and search. |
-| `namespace` | string | No | Agent namespace to scope results: `"lore"`, `"recommender"`, `"hardware"`. Omit to search all. |
-| `filters` | object | No | Arbitrary metadata key/value pairs to AND-filter chunks (e.g., `universe`, `doc_type`, `game_id`). |
-| `top_k` | integer (1–50) | No | Number of results to return. Default: 5. |
+| `query` | string | Yes | The natural-language query to embed (at `384` dims) and search. |
+| `top_k` | integer (1–50) | No | Number of results to return. Default: `5` (higher values such as `20`, up to `50`, are used by tools like `summarize_timeline_events`). |
+| `game_id` | integer | No | Optional direct filter on `t_games.id`. |
+| `filters` | object | No | Optional metadata/domain filters (`{ universe?: string, ... }`). For Milestone 1, `filters.universe` matches `t_games.title` case-insensitively (`ILIKE`). Additional filters (`doc_type`, `genre`, etc.) are added in Milestones 3–4 per agent DB. |
 
 **Response:**
 
@@ -508,8 +521,7 @@ and metadata filtering for per-agent scoping.**
       "metadata": {
         "universe": "Elden Ring",
         "doc_type": "character",
-        "source": "https://eldenring.fandom.com/wiki/Malenia",
-        "agent_namespace": "lore"
+        "source": "https://eldenring.fandom.com/wiki/Malenia"
       },
       "score": 0.913
     }
@@ -521,27 +533,32 @@ and metadata filtering for per-agent scoping.**
 |---|---|---|
 | `results` | array | Ranked list of matching chunks. |
 | `results[].text` | string | The raw chunk text. |
-| `results[].metadata` | object | All metadata stored alongside the chunk (universe, doc_type, source URL, etc.). |
+| `results[].metadata` | object | Metadata stored alongside the chunk (universe, doc_type, source URL, etc.). |
 | `results[].score` | float | Similarity score: inner product `(embedding <#> query_embedding) * -1`. Higher is more similar. |
 
-### Current retriever limitations (to be resolved)
+### Current retriever limitations (to be resolved in Milestone 1)
 
-The current `POST /retrieve` implementation uses `game_id` (integer) as the only filter and has no
-`namespace` support. The `agent_namespace` column does not yet exist in `t_fandom_document_chunks`.
-These must be added before connecting live agents (see [Section 10](#10-known-issues)).
+The Milestone 0 `POST /retrieve` implementation currently supports `game_id` (integer) as the only
+filter against a single DB. Milestone 1 adds `filters.universe` (case-insensitive `ILIKE` match
+against `t_games.title`) and deploys `goc-rag-retriever` as `goc-retriever-lore` (`:3001`) backed
+by `goc-db-lore` (`:5432`) (see [Section 10](#10-known-issues)).
 
 ---
 
 ## 7. Data Model
 
-### Existing tables
+Each agent owns an isolated PostgreSQL 16 + pgvector database (`goc-db-lore :5432`,
+`goc-db-recommender :5433`, `goc-db-hardware :5434`). Because the database itself is the isolation
+boundary, no `agent_namespace` column is needed on any table.
+
+### Existing tables (`goc-db-lore` — Milestone 0 schema)
 
 **`t_games`** — Registry of all games in the knowledge base.
 
 | Column | Type | Notes |
 |---|---|---|
 | `id` | BIGSERIAL PK | Referenced by all other tables. |
-| `title` | VARCHAR(255) | Human-readable game title. |
+| `title` | VARCHAR(255) | Human-readable game title. Matched case-insensitively (`ILIKE`) by `filters.universe`. |
 | `fandom_url` | VARCHAR(255) UNIQUE | MediaWiki `api.php` endpoint URL. Used as natural dedup key. |
 | `last_time_scraped` | TIMESTAMP | Updated by the scraper. Drives oldest-first scraping order. |
 
@@ -567,7 +584,7 @@ These must be added before connecting live agents (see [Section 10](#10-known-is
 | `doc_id` | BIGSERIAL FK | References `t_fandom_documents.id`. Cascades on delete. |
 | `game_id` | BIGINT FK | Denormalized for query performance. References `t_games.id`. |
 | `chunk` | JSONB | `{ text: string, metadata: { ... } }` — LlamaIndex node format. |
-| `embedding` | VECTOR(1536) | `text-embedding-3-small` at 1536 dims. (See known issue below: currently `VECTOR(384)` in `init-db.sql`.) |
+| `embedding` | `VECTOR(384)` | `text-embedding-3-small` at `384` dims (`EMBEDDING_DIMENSIONS=384`) — canonical for M0–M4. Upgrading to `VECTOR(1536)` is tracked in the Icebox. |
 | `created_at` | TIMESTAMP | |
 
 **HNSW index:**
@@ -579,23 +596,9 @@ CREATE INDEX ON t_fandom_document_chunks
 The `vector_ip_ops` operator class means all similarity queries must use the `<#>` (inner product)
 operator, not `<->` (L2) or `<=>` (cosine).
 
-### Tables to add (not yet created)
+### Per-agent tables to add in Milestones 3–4
 
-**`agent_namespace` column on `t_fandom_document_chunks`**
-
-The retriever needs namespace-scoped search. Add before connecting live agents:
-
-```sql
-ALTER TABLE t_fandom_document_chunks
-  ADD COLUMN agent_namespace VARCHAR(50);
-
-CREATE INDEX ON t_fandom_document_chunks (agent_namespace);
-```
-
-All existing lore chunks should be backfilled with `agent_namespace = 'lore'`. The ingestion
-pipeline scripts must be updated to write `agent_namespace` at chunk creation time.
-
-**`t_game_metadata`** — Structured game metadata for the Gameplay Recommender.
+**`t_game_metadata`** (in `goc-db-recommender`) — Structured game metadata for the Gameplay Recommender.
 
 | Column | Type | Notes |
 |---|---|---|
@@ -610,7 +613,7 @@ pipeline scripts must be updated to write `agent_namespace` at chunk creation ti
 | `metacritic_score` | SMALLINT | |
 | `steam_app_id` | BIGINT | For live price lookups. |
 
-**`t_sys_requirements`** — Structured PC requirements for the Hardware Agent.
+**`t_sys_requirements`** (in `goc-db-hardware`) — Structured PC requirements for the Hardware Agent.
 
 | Column | Type | Notes |
 |---|---|---|
@@ -633,16 +636,16 @@ pipeline scripts must be updated to write `agent_namespace` at chunk creation ti
 
 | Decision | Choice | Rationale |
 |---|---|---|
-| **LLM provider** | OpenAI (GPT-4o, GPT-4o-mini) | Strong JSON output, large context (128K on 4o), well-documented tool-calling API, established reliability. Claude models (claude-sonnet-4-6) are an evaluated alternative for the Recommender. |
-| **Embedding model** | `text-embedding-3-small` (1536 dims) | Best cost/quality tradeoff in the OpenAI embedding family for semantic retrieval. Already in use in the ingestion pipeline. |
-| **Vector database** | PostgreSQL 16 + pgvector | Avoids a separate vector DB service (Pinecone, Weaviate). The knowledge base is gaming data, not real-time — no streaming ingestion is needed. pgvector HNSW delivers sub-second ANN search at the scale of millions of chunks. Simplifies the Docker Compose topology significantly. |
+| **LLM provider** | OpenAI (GPT-4o, GPT-4o-mini) | Strong JSON output, large context (128K on 4o), well-documented tool-calling API, established reliability. Claude models (`claude-sonnet-4-6`, `claude-haiku-4-5`) are evaluated alternatives for the Recommender and Router. |
+| **Embedding model** | `text-embedding-3-small` (`384` dims, `EMBEDDING_DIMENSIONS=384`) | Canonical for M0–M4. Keeps HNSW indexes compact and fast while maintaining strong semantic retrieval quality. Already in use across ingestion and retriever. Upgrading to `1536` dims is tracked in the Icebox. |
+| **Vector database** | PostgreSQL 16 + pgvector (one instance per agent) | Avoids a separate vector DB service (Pinecone, Weaviate). Per-agent DB instances (`goc-db-lore`, `goc-db-recommender`, `goc-db-hardware`) give hard data isolation, independent schemas, and independent HNSW tuning. |
 | **HNSW index operator** | `vector_ip_ops` (inner product `<#>`) | Already in use. All retrieval queries must use `<#>`. Do NOT mix operators — using `<->` or `<=>` against a `vector_ip_ops` index will do a full scan. |
 | **Agent framework** | LangChain.js | Provides chains, tool definitions, memory, and ReAct loop primitives. Chosen over LlamaIndex.ts for the agent layer (LlamaIndex.ts is used for the ingestion chunker only) because LangChain has stronger agent tooling (tool-calling, ReAct, self-reflection patterns). |
-| **Retriever framework** | NestJS + node-postgres (`pg`) | NestJS gives the retriever a structured, testable, dependency-injected service layer. `pg` Pool handles connection management. Opossum circuit breaker + p-retry for resilience. |
-| **API gateway framework** | Express or Fastify | Lightweight, well-understood in Node.js ecosystem. No heavy framework overhead needed for a gateway layer. Decision between the two is deferred. |
+| **Service & gateway framework** | NestJS + Fastify adapter (resolved) | Used consistently across the Router Service (`goc-router-agent`), standalone worker agent microservices (`goc-lore-agent`, `goc-recommender-agent`, `goc-hardware-agent`), Retriever instances (`goc-rag-retriever`), and Reranker (`goc-reranker`). Provides structured DI, testability, and Fastify performance. |
+| **Retriever DB client & resilience** | node-postgres (`pg`) + Opossum + p-retry | `pg` Pool handles connection management; Opossum circuit breaker + p-retry provide resilient DB queries. |
 | **Reranking** | Cohere Rerank API (cross-encoder) | Fastest to integrate. Cohere's `rerank-english-v3.0` model is a strong general-purpose cross-encoder. Self-hosted `cross-encoder/ms-marco-MiniLM-L-6-v2` is the cost-optimized fallback once volume justifies it. |
 | **Ingestion chunker** | LlamaIndex `SentenceSplitter` | Sentence-aware splitting preserves semantic coherence in lore text. Already implemented. |
-| **Session/memory** | Window buffer (last N turns, stored in API Service memory) | Sufficient for POC. Summarizing memory (LangChain `ConversationSummaryMemory`) is the upgrade path for long sessions. Persistent memory (Redis, Postgres) deferred until multi-user production. |
+| **Session/memory** | Window buffer (last N turns, stored in Router Service memory) | Sufficient for POC; passed to worker agents via `POST /chat` (`conversation_history`). Summarizing memory (`ConversationSummaryMemory`) and persistent memory (Redis) are deferred until multi-user production. |
 
 ---
 
@@ -650,22 +653,40 @@ pipeline scripts must be updated to write `agent_namespace` at chunk creation ti
 
 ### Protocol
 
-The CLI ↔ API Service channel uses **WebSockets** (socket.io). All internal service-to-service
-communication (agent → retriever, agent → reranker) uses HTTP/1.1 REST with JSON payloads.
-No message queues or gRPC in phase 1 (adds operational complexity without measurable latency
-benefit at this scale).
+The CLI ↔ Router Service channel uses **WebSockets** (socket.io). All internal service-to-service
+communication (**Router Service → Worker Agents**, **Worker Agent → Retriever**, **Worker Agent →
+Reranker**) uses **HTTP/1.1 REST** with JSON payloads. No message queues or gRPC in M1–M4 (adds
+operational complexity without measurable latency benefit at this scale).
+
+### Canonical Port Map
+
+| Service | Port | Role |
+|---|---|---|
+| `goc-router-agent` | `3000` | WebSocket gateway, session memory, intent classifier, HTTP dispatcher |
+| `goc-retriever-lore` | `3001` | Lore Keeper retriever (`goc-rag-retriever`) |
+| `goc-retriever-recommender` | `3002` | Gameplay Recommender retriever (`goc-rag-retriever`) |
+| `goc-retriever-hardware` | `3003` | Hardware Expert retriever (`goc-rag-retriever`) |
+| `goc-lore-agent` | `3011` | Lore Keeper standalone NestJS + Fastify agent (`POST /chat`, `GET /health`) |
+| `goc-recommender-agent` | `3012` | Gameplay Recommender standalone NestJS + Fastify agent (`POST /chat`, `GET /health`) |
+| `goc-hardware-agent` | `3013` | Hardware Expert standalone NestJS + Fastify agent (`POST /chat`, `GET /health`) |
+| `goc-reranker` | `3020` | Cross-encoder reranker (`POST /rerank`, `GET /health`) |
+| `goc-db-lore` | `5432` | Postgres 16 + pgvector for Lore Keeper (`VECTOR(384)`) |
+| `goc-db-recommender` | `5433` | Postgres 16 + pgvector for Gameplay Recommender (`VECTOR(384)`) |
+| `goc-db-hardware` | `5434` | Postgres 16 + pgvector for Hardware Expert (`VECTOR(384)`) |
 
 ### Call graph
 
 ```
 CLI Chat Client
-  ⇄ WS /ws?session_id=<id> ⇄ Router Service (WebSocket gateway)
-      → [internal] Router classification (LangChain.js)
-      → [internal] Worker Agent (Lore Keeper / Recommender / Hardware Expert)
-          → POST /retrieve → Retriever Service
-              → POST /rerank → Reranker Service (when RERANKER_ENABLED=true)
+  ⇄ WS /ws?session_id=<id> ⇄ goc-router-agent (:3000 — WebSocket gateway)
+      → [internal] Router intent classification (LangChain.js + GPT-4o-mini)
+      → HTTP POST /chat → Standalone Worker Agent (:3011 / :3012 / :3013)
+          → HTTP POST /retrieve → Dedicated Retriever (:3001 / :3002 / :3003) → Per-Agent DB (:5432 / :5433 / :5434)
+          ← candidate chunks
+          → HTTP POST /rerank → goc-reranker (:3020, when RERANKER_ENABLED=true)
           ← reranked chunks
-      ← structured answer
+          → LLM generation (OpenAI / Anthropic)
+      ← HTTP 200 { content, sources? }
   ← emit "response" { content, agent_used, sources }
 ```
 
@@ -673,77 +694,43 @@ CLI Chat Client
 
 | Failure | Handling |
 |---|---|
+| Worker agent HTTP error / timeout | Router retries once on transient 5xx/network error; if still unavailable, emits a user-friendly `error` event to the CLI and logs `session_id` + `route`. |
 | Retriever returns empty results | Agent continues with empty context; LLM instructed to respond "I don't have enough information in my knowledge base to answer this." Do not hallucinate. |
-| Retriever HTTP error (4xx/5xx) | pRetry: 3 retries, exponential backoff starting at 200 ms. Opossum circuit breaker: opens after 50% error rate over 5 calls; resets after 30 s. |
+| Retriever HTTP error (4xx/5xx) | p-retry: 2 retries in agent layer (3 retries in retriever → Postgres with exponential backoff starting at 200 ms). Opossum circuit breaker in retriever opens after 50% error rate over 5 calls; resets after 30 s. |
 | Reranker unavailable | Fall through to un-reranked retriever results (degraded mode). Log warning. Do not fail the request. |
 | Router Agent LLM error | Default route to `GENERAL_CHAT` (safest fallback). Log error. |
-| Generation LLM error | Return a user-friendly error message via API Service. Log with `session_id` and `route`. |
-| Postgres connection failure | Circuit breaker opens. Retriever returns 503. All dependent agents fail gracefully per above. |
+| Generation LLM error | Worker agent returns 502/503; Router Service emits a user-friendly `error` event and logs `session_id` and `route`. |
+| Postgres connection failure | Circuit breaker opens in the affected retriever; retriever returns 503. Other agents' databases remain completely unaffected. |
 
 ### Retry strategy
 
-| Service | Retries | Backoff |
+| Service hop | Retries | Backoff |
 |---|---|---|
+| Router Service → Worker Agent (`POST /chat`) | 1 retry on transient 5xx / timeout | Exponential backoff, min 300 ms |
+| Worker Agent → Retriever (`POST /retrieve`) | 2 retries, factor 2, min 300 ms | p-retry in agent layer |
 | Retriever → Postgres | 3 retries, factor 2, min 200 ms | p-retry + Opossum |
-| Agent → Retriever | 2 retries, factor 2, min 300 ms | p-retry in agent layer |
-| Agent → Reranker | 1 retry, then skip reranking | Graceful degradation |
-| API Service → LLM | 2 retries on 429/503, then error | OpenAI SDK default + override |
+| Worker Agent → Reranker (`POST /rerank`) | 1 retry, then skip reranking | Graceful degradation |
+| Router / Worker Agent → LLM | 2 retries on 429/503, then error | OpenAI SDK default + override |
 
 ### Health checks
 
 The Router Service `GET /health` probes all downstream services:
-- `GET /health` on the Retriever Service
-- `GET /health` on the Reranker Service (when deployed)
-- Postgres connectivity check (SELECT 1)
+- `GET /health` on each deployed Worker Agent (`goc-lore-agent:3011`, `goc-recommender-agent:3012`, `goc-hardware-agent:3013`)
+- `GET /health` on each deployed Retriever Service (`goc-retriever-lore:3001`, `goc-retriever-recommender:3002`, `goc-retriever-hardware:3003`)
+- `GET /health` on the Reranker Service (`goc-reranker:3020`, when deployed)
+- Postgres connectivity checks (`SELECT 1`) via each retriever's health probe across the per-agent databases (`goc-db-lore:5432`, `goc-db-recommender:5433`, `goc-db-hardware:5434`)
 
 ---
 
 ## 10. Known Issues
 
-These are confirmed bugs or mismatches in the current codebase that must be resolved before
-connecting live agents.
+All Milestone 0 / Milestone 1 prerequisite bugs and gaps have been resolved:
 
-### 10.1 Embedding dimension mismatch
+- **Resolved — `FILTER_BY_GAMES` type coercion bug:** Fixed in `goc-dev-env/scripts/wiki-scraper-script.js` by trimming split IDs, treating empty strings as unset, and comparing with `String(game.id).trim()`.
+- **Resolved — Hardcoded DB target in ingestion scripts:** All four ingestion scripts in `goc-dev-env/scripts/` now support `ENV_FILE`, `DATABASE_URL`, `POSTGRES_HOST`, and `POSTGRES_PORT`.
+- **Resolved — Retriever `filters.universe` & `DATABASE_URL` support:** `goc-rag-retriever` now accepts `filters.universe` (case-insensitive `ILIKE` match against `t_games.title`) and optional `DATABASE_URL` pool config.
 
-`init-db.sql` defines `embedding VECTOR(384)` with a comment claiming text-embedding-3-small
-outputs 384 dimensions. This is incorrect. `text-embedding-3-small` outputs **1536 dimensions**
-by default (or a custom dimension if `dimensions` is set in the API call). The `docker-compose.yml`
-for the retriever correctly sets `EMBEDDING_DIMENSIONS=384` which truncates to 384, creating an
-inconsistency with any chunks already embedded at 1536.
-
-**Resolution required before running the pipeline end-to-end:**
-1. Decide on a canonical dimension: **1536** (full model output, best quality).
-2. Update `init-db.sql` to `VECTOR(1536)`.
-3. Update `docker-compose.yml` for the retriever to `EMBEDDING_DIMENSIONS=1536`.
-4. Drop and recreate the HNSW index after changing the column type.
-5. Re-embed all existing chunks (or truncate and restart ingestion).
-
-### 10.2 `FILTER_BY_GAMES` type coercion bug
-
-In the scraper script, `FILTER_BY_GAMES` is split from the env string into an array of strings.
-But `game.id` from Postgres is a JavaScript number. `FILTER_BY_GAMES.includes(game.id)` compares
-`string[]` against `number` and always returns false — the filter silently does nothing.
-
-**Resolution:** Coerce the split values to numbers:
-```js
-const FILTER_BY_GAMES = process.env.FILTER_BY_GAMES?.split(',').map(Number) ?? [];
-```
-
-### 10.3 `init-db.sql` syntax error
-
-The `t_fandom_documents` CREATE TABLE statement ends with a stray `t` character instead of `);`
-(around line 28 of the current file). This will cause DB initialization to fail on a fresh Docker
-volume.
-
-**Resolution:** Fix the closing token to `);`.
-
-### 10.4 `agent_namespace` column missing
-
-`t_fandom_document_chunks` has no `agent_namespace` column. The current retriever filters only by
-`game_id`. Namespace-scoped retrieval (`namespace: "lore"`) required by all agent designs cannot
-be implemented until this column is added and backfilled.
-
-**Resolution:** Add column, create index, update ingestion scripts, backfill existing chunks.
+No blocking known issues remain before implementing `goc-lore-agent` (Milestone 1).
 
 ---
 
@@ -753,25 +740,25 @@ be implemented until this column is added and backfilled.
 
 | Question | Context | Impact |
 |---|---|---|
-| GPT-4o vs. claude-sonnet-4-6 for the Recommender | Both are strong at nuanced multi-criteria reasoning. Cost and latency differ. | Evaluate on 20+ recommendation queries before committing. |
-| Express vs. Fastify for the API Service | Both are valid. Fastify has slightly better throughput and schema validation. | Low impact — either works. Pick one and don't revisit. |
+| GPT-4o vs. `claude-sonnet-4-6` for the Recommender | Both are strong at nuanced multi-criteria reasoning. Cost and latency differ. | Evaluate on 20+ recommendation queries before committing. |
 | Self-hosted reranker vs. Cohere | Cohere Rerank API is fast to ship; `ms-marco-MiniLM` is cheaper at scale. | Cost-sensitive decision. Start with Cohere; benchmark volume before switching. |
 | Session memory persistence | Currently in-process memory (lost on restart). Redis or Postgres-backed sessions needed for production. | Not a blocker for POC. Required before multi-user deployment. |
-| Hybrid search (BM25 + semantic) | Named entities (character names, GPU model numbers) are retrieved poorly by semantic search alone. Postgres `tsvector` full-text search can complement pgvector. | Phase 3 feature. Prioritize for Hardware Agent (exact component model matching). |
+| Hybrid search (BM25 + semantic) | Named entities (character names, GPU model numbers) are retrieved poorly by semantic search alone. Postgres `tsvector` full-text search can complement pgvector. | Milestone 5 feature. Prioritize for Hardware Agent (exact component model matching) and upgrade Lore Keeper's `summarize_timeline_events` beyond M1 semantic top-k retrieval. |
 | Graph-based retrieval for lore | Character/faction relationships are graph-structured. Multi-hop lore queries ("Who are all the factions that serve Malenia?") would benefit from graph traversal. | Exploratory — not in current roadmap. |
 
-### Future work (not in current roadmap)
+### Future work (Icebox — not in active M1–M5 roadmap)
 
-- **Streaming responses:** Stream generation tokens via `chunk` WebSocket events from the API
+- **Embedding dimension upgrade (`384` → `1536` dims):** Increase from `VECTOR(384)` to full `1536`-dim `text-embedding-3-small` embeddings (`EMBEDDING_DIMENSIONS=1536`) for higher retrieval quality before production launch.
+- **Streaming responses:** Stream generation tokens via `chunk` WebSocket events from the Router
   Service to the CLI for lower perceived latency on long GPT-4o answers.
 - **Multi-user production deployment:** Replace in-process session memory with Redis. Add Postgres
-  connection pooling via PgBouncer.
+  connection pooling via PgBouncer per retriever DB.
 - **Evaluation harness:** Automated retrieval quality scoring (MRR, nDCG) and generation quality
   scoring (RAGAS) on a labeled test set per agent. Target: 20+ queries per agent, retrieval
   recall >= 0.8 at top-5.
 - **`fetch_user_library` tool:** Integrate with a user game library (Steam API) to avoid
   recommending games the user already owns.
-- **Cost monitoring:** Track `tokens_used` per request in the API Service logs. Aggregate by
+- **Cost monitoring:** Track `tokens_used` per request in the Router Service logs. Aggregate by
   `agent_used` to measure per-agent LLM cost.
 - **Observability:** Structured JSON logging (already planned), distributed tracing (e.g.,
   OpenTelemetry) for end-to-end latency breakdown across services.

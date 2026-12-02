@@ -19,14 +19,15 @@ The data pipeline, vector store, and basic retriever are live. The system can in
 The first end-to-end working chatbot path. A user can ask a lore question about a game and receive an accurate, grounded answer sourced from Fandom wiki data.
 
 **Lore Keeper Retriever + DB (`goc-retriever-lore` / `goc-db-lore`):**
-- [ ] Deploy `goc-rag-retriever` as `goc-retriever-lore` with lore-scoped env vars (`DATABASE_URL` → `goc-db-lore`, `AGENT_NAMESPACE=lore`)
-- [ ] Update ingestion scripts to populate `goc-db-lore`
+- [ ] Deploy `goc-rag-retriever` as `goc-retriever-lore` (port `3001`) with lore-scoped env vars (`POSTGRES_*` / `DATABASE_URL` → `goc-db-lore` on port `5432`, `EMBEDDING_DIMENSIONS=384`)
+- [x] Add `filters.universe` support to `POST /retrieve` in `goc-rag-retriever` (matches `t_games.title` case-insensitively via `ILIKE`; contract: `{ query, top_k?, game_id?, filters?: { universe?: string, ... } }`)
+- [x] Parameterize ingestion scripts via `ENV_FILE` / `POSTGRES_*` / `DATABASE_URL` and fix the `FILTER_BY_GAMES` string-vs-number type coercion bug (ready to populate `goc-db-lore`)
 
-**Lore Keeper agent:**
-- [ ] Implement Lore Keeper agent (LangChain.js, GPT-4o)
+**Lore Keeper agent (`goc-lore-agent`):**
+- [ ] Implement `goc-lore-agent` as a standalone NestJS + Fastify HTTP microservice (port `3011`, LangChain.js + GPT-4o) exposing `POST /chat` (`{ message, session_id?, conversation_history? }` → `{ content, sources? }`) and `GET /health`
 - [ ] System prompt: storytelling historian, grounded in retrieved context only
-- [ ] Tool: `search_lore_database(universe, query)` — calls `goc-retriever-lore` with `filters.universe`
-- [ ] Tool: `summarize_timeline_events(character_name)` — retrieves all chunks mentioning a character, synthesizes chronological history
+- [ ] Tool: `search_lore_database(universe, query)` — calls `goc-retriever-lore` (`POST /retrieve`) with `filters.universe`
+- [ ] Tool: `summarize_timeline_events(character_name, universe?)` — uses semantic retrieval via `POST /retrieve` with a higher `top_k` (e.g. `20`, max `50`) and optional `filters.universe` to synthesize a chronological history (full keyword/hybrid recall deferred to Milestone 5)
 
 ---
 
@@ -34,7 +35,7 @@ The first end-to-end working chatbot path. A user can ask a lore question about 
 
 The product has a real Router Service, a CLI client, intent classification, and a Reranker. Any query can be typed into the CLI and routed to the Lore Keeper end-to-end. The Router Service owns the WebSocket gateway, session memory, and orchestration.
 
-**Router Service (NestJS + Fastify + `@nestjs/websockets` + LangChain.js):**
+**Router Service (`goc-router-agent`, port `3000` — NestJS + Fastify + `@nestjs/websockets` + LangChain.js):**
 - [ ] WebSocket gateway `WS /ws?session_id=<id>`: accepts `message` events, emits `response`, `chunk`, `clarification`, and `error` events
 - [ ] Session/conversation memory: window buffer per `session_id`, keyed at connection time
 - [ ] Zero-shot JSON intent classification: `{ route: LORE | RECOMMENDATION | HARDWARE | GENERAL_CHAT, confidence: float }`
@@ -42,15 +43,15 @@ The product has a real Router Service, a CLI client, intent classification, and 
 - [ ] Fallback to `GENERAL_CHAT` for unclassified queries
 - [ ] Confidence threshold: if < 0.7, emit `clarification` event; client must reply with a `message` event
 - [ ] Initially hardcoded to route only to Lore Keeper; expand as agents are added
-- [ ] Worker agent orchestration and dispatch (internal function calls to Lore Keeper, Recommender, Hardware Expert agents)
+- [ ] Worker agent orchestration and dispatch over HTTP/1.1 REST (`POST /chat`) to standalone worker agent microservices (`goc-lore-agent:3011`, `goc-recommender-agent:3012`, `goc-hardware-agent:3013`)
 - [ ] Response aggregation and relay back to CLI via WebSocket
-- [ ] `GET /health`: probes all agent retrievers, Reranker, and their DBs
+- [ ] `GET /health`: probes all worker agents, agent retrievers, Reranker, and their DBs
 - [ ] Structured JSON logging: `session_id`, `route`, `latency_ms`, `tokens_used`
 - [ ] Rate limiting + API key auth (enforced at WebSocket handshake)
 - [ ] Docker Compose service definition
 - [ ] 30+ labeled routing unit tests, target >= 90% classification accuracy
 
-**Reranker Service (NestJS + Fastify + Cohere):**
+**Reranker Service (`goc-reranker`, port `3020` — NestJS + Fastify + Cohere):**
 - [ ] `POST /rerank`: `{ query, candidates, top_k }` → `{ results: [{ text, metadata, score }] }`
 - [ ] Cohere Rerank API (`rerank-english-v3.0`) as initial implementation
 - [ ] `RERANKER_ENABLED` env toggle for dev bypass
@@ -72,16 +73,16 @@ The product has a real Router Service, a CLI client, intent classification, and 
 A user can describe their taste in games and receive a personalized recommendation with a "Why you'll like it" justification grounded in real review and metadata.
 
 **Recommender Retriever + DB (`goc-retriever-recommender` / `goc-db-recommender`):**
-- [ ] Deploy `goc-rag-retriever` as `goc-retriever-recommender` with recommender-scoped env vars (`DATABASE_URL` → `goc-db-recommender`, `AGENT_NAMESPACE=recommender`)
+- [ ] Deploy `goc-rag-retriever` as `goc-retriever-recommender` (port `3002`) with recommender-scoped env vars (`POSTGRES_*` / `DATABASE_URL` → `goc-db-recommender` on port `5433`, `EMBEDDING_DIMENSIONS=384`)
 - [ ] Source and ingest game metadata: title, genre, tags, developer, release year (IGDB API or Kaggle)
 - [ ] Source and ingest review/sentiment data: Steam summaries, Metacritic, user reviews
 
-**Recommender agent:**
-- [ ] Implement Gameplay Recommender (LangChain.js, GPT-4o or `claude-sonnet-4-6`)
+**Recommender agent (`goc-recommender-agent`):**
+- [ ] Implement `goc-recommender-agent` as a standalone NestJS + Fastify HTTP microservice (port `3012`, `POST /chat`, `GET /health`) using LangChain.js + GPT-4o or `claude-sonnet-4-6`
 - [ ] System prompt: personalized curator, always includes "Why you'll like it" grounded in context
-- [ ] Tool: `vector_search_games(query, filters)` — calls `goc-retriever-recommender`
+- [ ] Tool: `vector_search_games(query, filters)` — calls `goc-retriever-recommender` (`POST /retrieve`)
 - [ ] Tool: `fetch_current_price(game_id)` — CheapShark or Steam API
-- [ ] Wire Router Service to route `RECOMMENDATION` queries to this agent
+- [ ] Wire Router Service to dispatch `RECOMMENDATION` queries to `goc-recommender-agent` over HTTP (`POST /chat`)
 
 ---
 
@@ -90,18 +91,18 @@ A user can describe their taste in games and receive a personalized recommendati
 A user can describe their PC specs and ask whether they can run a specific game. The agent delivers a clear Can Run / Cannot Run / Borderline verdict with recommended settings.
 
 **Hardware Retriever + DB (`goc-retriever-hardware` / `goc-db-hardware`):**
-- [ ] Deploy `goc-rag-retriever` as `goc-retriever-hardware` with hardware-scoped env vars (`DATABASE_URL` → `goc-db-hardware`, `AGENT_NAMESPACE=hardware`)
+- [ ] Deploy `goc-rag-retriever` as `goc-retriever-hardware` (port `3003`) with hardware-scoped env vars (`POSTGRES_*` / `DATABASE_URL` → `goc-db-hardware` on port `5434`, `EMBEDDING_DIMENSIONS=384`)
 - [ ] Source and ingest system requirements for thousands of games (PCGamingWiki API or scrape)
 - [ ] Source and ingest GPU/CPU benchmark hierarchy data
 - [ ] Source and ingest PCGamingWiki known bugs, fixes, and optimal settings pages
 
-**Hardware Expert agent:**
-- [ ] Implement Hardware Expert (LangChain.js, GPT-4o-mini)
+**Hardware Expert agent (`goc-hardware-agent`):**
+- [ ] Implement `goc-hardware-agent` as a standalone NestJS + Fastify HTTP microservice (port `3013`, `POST /chat`, `GET /health`) using LangChain.js + GPT-4o-mini
 - [ ] System prompt: analytical hardware advisor, always outputs Can Run / Cannot Run / Borderline verdict
-- [ ] Tool: `check_sys_reqs(game_name)` — calls `goc-retriever-hardware` with `doc_type='sys_reqs'`
+- [ ] Tool: `check_sys_reqs(game_name)` — calls `goc-retriever-hardware` (`POST /retrieve`) with `filters.doc_type='sys_reqs'`
 - [ ] Tool: `compare_hardware(user_component, required_component)` — logic tool using benchmark hierarchy
 - [ ] Structured output validation: response must include a verdict field
-- [ ] Wire Router Service to route `HARDWARE` queries to this agent
+- [ ] Wire Router Service to dispatch `HARDWARE` queries to `goc-hardware-agent` over HTTP (`POST /chat`)
 
 ---
 
