@@ -52,7 +52,8 @@ answer them.
 | HNSW index (`vector_ip_ops`) | Done |
 | Retriever service (`POST /retrieve`) | Done (basic — single DB, `game_id` filter only; `filters.universe` & per-agent deployment in M1) |
 | Router Service (`goc-router-agent` — WebSocket gateway + orchestration) | Not started |
-| Lore Keeper Agent (`goc-lore-agent`) | Not started |
+| Session Service (`goc-session-service` + `goc-db-sessions` — persistent chat history) | Not started |
+| Lore Keeper Agent (`goc-lore-agent`) | Done |
 | Gameplay Recommender Agent (`goc-recommender-agent`) | Not started |
 | Hardware & Tech Support Agent (`goc-hardware-agent`) | Not started |
 | Reranker Service (`goc-reranker`) | Not started |
@@ -75,11 +76,11 @@ answer them.
 │                   ROUTER SERVICE — goc-router-agent :3000               │
 │            (NestJS + Fastify + @nestjs/websockets + LangChain.js)       │
 │  • WebSocket gateway (socket.io): persistent chat per session_id        │
-│  • Session/memory management (window buffer per session_id)             │
 │  • Auth (API key), rate limiting, structured logging                    │
+│  • Fetches/persists conversation history via goc-session-service :3021  │
 │  • Intent classification (zero-shot, GPT-4o-mini)                       │
 │  • HTTP/1.1 REST dispatch (POST /chat) to standalone worker agents      │
-│  • GET /health — probes worker agents, retrievers, reranker, and DBs    │
+│  • GET /health — probes session svc, workers, retrievers, reranker, DBs │
 └─────────┬──────────────────────────┬──────────────────────────┬─────────┘
           │ HTTP POST /chat          │ HTTP POST /chat          │ HTTP POST /chat
           ▼                          ▼                          ▼
@@ -108,6 +109,9 @@ answer them.
 │ Postgres 16+pgvector│  │  Postgres 16+pgvector   │  │  Postgres 16+pgvector   │
 │  VECTOR(384)        │  │  VECTOR(384)            │  │  VECTOR(384)            │
 └─────────────────────┘  └─────────────────────────┘  └─────────────────────────┘
+
+  Router Service also calls (over HTTP/1.1 REST):
+    • goc-session-service :3021 — /sessions, /sessions/:id/messages → TCP → goc-db-sessions :5435 (Postgres 16)
 
   Worker Agents also call (over HTTP/1.1 REST):
     • goc-reranker :3020 — POST /rerank { query, candidates, top_k } (Cohere, toggleable via RERANKER_ENABLED)
@@ -139,7 +143,7 @@ answer them.
 | | |
 |---|---|
 | **Responsibility** | Terminal-based UI. Opens a persistent WebSocket connection to the Router Service. Sends user messages as `message` events. Displays `response`, `chunk`, `clarification`, and `error` events from the server. |
-| **Does NOT own** | Routing, retrieval, generation, session state (`session_id` is sent at connect time; state lives in the Router Service). |
+| **Does NOT own** | Routing, retrieval, generation, session state (`session_id` is sent at connect time; state is persisted in `goc-session-service` via the Router Service). |
 | **Tech stack** | Node.js, `readline` or `inquirer`, `socket.io-client` |
 | **Interface** | `WS /ws?session_id=<id>` on the Router Service (`goc-router-agent:3000`) |
 
@@ -147,11 +151,11 @@ answer them.
 
 | | |
 |---|---|
-| **Responsibility** | Single entry point for all clients. Owns WebSocket gateway (socket.io) for persistent chat sessions. Manages session/conversation memory (window buffer keyed by `session_id`). Enforces auth (API key) and rate limiting. Performs zero-shot intent classification. Dispatches queries over HTTP/1.1 REST (`POST /chat`) to standalone worker agent microservices and aggregates responses. Logs all message/response pairs with `session_id`, `route`, `latency_ms`, and `tokens_used`. |
-| **Does NOT own** | Retrieval, generation of final answers, reranking. |
+| **Responsibility** | Single entry point for all clients. Owns WebSocket gateway (socket.io) for persistent chat sessions. Enforces auth (API key) and rate limiting. Fetches recent conversation history and persists new turns via `goc-session-service` (`:3021`). Performs zero-shot intent classification. Dispatches queries (including fetched `conversation_history`) over HTTP/1.1 REST (`POST /chat`) to standalone worker agent microservices and aggregates responses. Logs all message/response pairs with `session_id`, `route`, `latency_ms`, and `tokens_used`. |
+| **Does NOT own** | Persistent session storage, retrieval, generation of final answers, reranking. |
 | **Tech stack** | Node.js, NestJS, Fastify adapter, `@nestjs/websockets`, socket.io, LangChain.js |
 | **LLM** | GPT-4o-mini (or `claude-haiku-4-5`) — fast, cheap, strong at structured JSON output for classification |
-| **Exposed endpoints** | `WS /ws?session_id=<id>` (persistent chat), `GET /health` (probes worker agents, agent retrievers, Reranker, and their DBs) |
+| **Exposed endpoints** | `WS /ws?session_id=<id>` (persistent chat), `GET /health` (probes Session Service, worker agents, agent retrievers, Reranker, and their DBs) |
 
 **WebSocket protocol (`WS /ws?session_id=<id>`)**
 
@@ -182,14 +186,45 @@ Server → Client  (event: "error"):
 
 If `confidence < 0.7`, the Router Service emits a `clarification` event before routing.
 
-### 3.3 Worker Agents (`goc-lore-agent :3011`, `goc-recommender-agent :3012`, `goc-hardware-agent :3013`)
+### 3.3 Session Service (`goc-session-service`, port `3021`)
+
+| | |
+|---|---|
+| **Responsibility** | Single source of truth for chat sessions and persistent conversation history. Creates, lists, retrieves, and deletes sessions, appends/queries ordered conversation turns (including optional `agent_used` and `sources` metadata) backed by `goc-db-sessions` (`:5435`), and assembles **token-budgeted, metadata-stripped context** (`GET /sessions/:sessionId/context`) combining an asynchronously maintained rolling `summary` of older turns with the most recent raw turns. Keeps `goc-router-agent` and all worker agents stateless across restarts and horizontal scaling, bounds internal payloads to ~5–20 KB, and serves session CRUD/history queries proxied for `goc-web` in Milestone 6. |
+| **Does NOT own** | WebSocket connections, intent routing, retrieval, reranking, answer generation. |
+| **Tech stack** | Node.js, NestJS, Fastify adapter, `pg` (node-postgres), PostgreSQL 16 (`goc-db-sessions`), OpenAI SDK (`GPT-4o-mini` for async rolling summaries) |
+| **Exposed endpoints** | `POST /sessions`, `GET /sessions`, `GET /sessions/:sessionId`, `DELETE /sessions/:sessionId`, `GET /sessions/:sessionId/messages?limit=<N>`, `GET /sessions/:sessionId/context?max_turns=<N>&max_tokens=<T>`, `POST /sessions/:sessionId/messages`, `GET /health` |
+| **Interface** | Called by Router Service over HTTP/1.1 REST; connects over TCP to `goc-db-sessions` (`:5435`). Worker agents do **not** call `goc-session-service` directly — the Router fetches bounded context and forwards `conversation_summary` + `conversation_history` in `POST /chat` so workers remain decoupled and independently testable. |
+
+**Key Session Service contracts:**
+
+```
+POST /sessions
+  Request:  { session_id?: string, title?: string }
+  Response: { id: string, title: string | null, created_at: string, updated_at: string }
+
+GET /sessions/:sessionId/messages?limit=50
+  Response: { messages: Array<{ id: number, role: "user" | "assistant", content: string, agent_used?: string, sources?: ChunkResult[], created_at: string }> }
+
+GET /sessions/:sessionId/context?max_turns=10&max_tokens=2000
+  Response: {
+    conversation_summary?: string,
+    conversation_history: Array<{ role: "user" | "assistant", content: string }>
+  }
+
+POST /sessions/:sessionId/messages
+  Request:  { role: "user" | "assistant", content: string, agent_used?: string, sources?: ChunkResult[] }
+  Response: { id: number, session_id: string, role: string, content: string, agent_used?: string, sources?: ChunkResult[], created_at: string }
+```
+
+### 3.4 Worker Agents (`goc-lore-agent :3011`, `goc-recommender-agent :3012`, `goc-hardware-agent :3013`)
 
 Each specialist worker agent lives in its own repository and runs as a **standalone NestJS + Fastify HTTP microservice** wrapping a self-contained LangChain.js agent. See [Section 5](#5-agent-definitions) for per-agent detail.
 
 | | |
 |---|---|
-| **Shared responsibility** | Expose `POST /chat` and `GET /health`. Receive a user message + optional `session_id` and `conversation_history` over HTTP/1.1 REST from the Router Service (or directly in standalone dev/testing), call its dedicated per-agent Retriever for relevant chunks, optionally call the Reranker, construct a grounded prompt with context, call the generation LLM, and return a structured JSON answer. |
-| **Does NOT own** | Routing decisions, persistent session state, WebSocket connections, embedding, vector indexing. |
+| **Shared responsibility** | Expose `POST /chat` and `GET /health`. Receive a user message + optional `session_id`, `conversation_summary`, and bounded `conversation_history` over HTTP/1.1 REST from the Router Service (or directly in standalone dev/testing), call its dedicated per-agent Retriever for relevant chunks, optionally call the Reranker, construct a grounded prompt with context, call the generation LLM, and return a structured JSON answer. |
+| **Does NOT own** | Routing decisions, persistent session state, direct calls to `goc-session-service`, WebSocket connections, embedding, vector indexing. |
 | **Tech stack** | Node.js, NestJS, Fastify adapter, LangChain.js |
 | **Exposed endpoints** | `POST /chat`, `GET /health` |
 | **Interface** | Called by Router Service over HTTP/1.1 REST (`POST /chat`); calls its dedicated Retriever (`POST /retrieve`) and Reranker (`POST /rerank`) via HTTP |
@@ -197,11 +232,19 @@ Each specialist worker agent lives in its own repository and runs as a **standal
 **POST /chat (standard worker agent contract):**
 
 ```
-Request:  { message: string, session_id?: string, conversation_history?: Array<{ role: string, content: string }> }
+Request:  {
+  message: string,                       // max 4,000 chars
+  session_id?: string,
+  conversation_summary?: string,         // optional rolling summary of older turns (max 2,000 chars)
+  conversation_history?: Array<{         // bounded recent window (max 20 turns, max 4,000 chars/turn)
+    role: "user" | "assistant",
+    content: string
+  }>
+}
 Response: { content: string, sources?: ChunkResult[] }
 ```
 
-### 3.4 Per-Agent Retriever Services (`goc-retriever-lore :3001`, `goc-retriever-recommender :3002`, `goc-retriever-hardware :3003`)
+### 3.5 Per-Agent Retriever Services (`goc-retriever-lore :3001`, `goc-retriever-recommender :3002`, `goc-retriever-hardware :3003`)
 
 | | |
 |---|---|
@@ -210,7 +253,7 @@ Response: { content: string, sources?: ChunkResult[] }
 | **Tech stack** | Node.js, NestJS, `pg` (node-postgres), OpenAI SDK, pgvector, Opossum, p-retry |
 | **Exposed endpoints** | `POST /retrieve` — see [Section 6](#6-per-agent-retriever-design) for full schema; `GET /health` |
 
-### 3.5 Reranker Service (`goc-reranker`, port `3020`)
+### 3.6 Reranker Service (`goc-reranker`, port `3020`)
 
 | | |
 |---|---|
@@ -226,14 +269,14 @@ Request:  { query: string, candidates: [{ text: string, metadata: object }], top
 Response: { results: [{ text: string, metadata: object, score: number }] }
 ```
 
-### 3.6 Per-Agent Postgres + pgvector Databases (`goc-db-lore :5432`, `goc-db-recommender :5433`, `goc-db-hardware :5434`)
+### 3.7 Databases (`goc-db-lore :5432`, `goc-db-recommender :5433`, `goc-db-hardware :5434`, `goc-db-sessions :5435`)
 
 | | |
 |---|---|
-| **Responsibility** | Isolated persistent storage for each agent's knowledge base data and `VECTOR(384)` embeddings. One Docker Postgres+pgvector instance per agent enables hard data isolation, independent schema evolution, and independent HNSW tuning. |
+| **Responsibility** | Isolated persistent PostgreSQL 16 storage per bounded context: three Postgres+pgvector instances for each agent's knowledge base and `VECTOR(384)` embeddings, plus a dedicated relational Postgres instance (`goc-db-sessions`) for chat sessions and message history. |
 | **Does NOT own** | Application logic, routing, generation. |
-| **Tech stack** | PostgreSQL 16, pgvector extension, Docker (`pgvector/pgvector:pg16`) |
-| **Interface** | Direct TCP connections from its paired Retriever Service and offline ingestion scripts only. No other service connects to a DB directly. |
+| **Tech stack** | PostgreSQL 16 + pgvector (`pgvector/pgvector:pg16`) for agent DBs; standard PostgreSQL 16 (`postgres:16`) for `goc-db-sessions` |
+| **Interface** | Direct TCP connections only from each DB's owning service (paired Retriever Service + offline ingestion scripts for agent DBs; `goc-session-service` for `goc-db-sessions`). No other service connects to a DB directly. |
 
 ---
 
@@ -247,19 +290,25 @@ Step 1: User types a message in the CLI Chat Client.
         { content: "Why did Malenia fight Radahn?" }
 
 Step 2: Router Service (goc-router-agent:3000) receives the request.
-        - Loads conversation history for session_id "abc123" (window buffer, last N turns).
-        - Appends the new message to history.
-        - Classifies intent using LangChain.js + GPT-4o-mini.
+        - Calls Session Service (goc-session-service:3021) over HTTP/1.1 REST:
+          GET  http://goc-session-service:3021/sessions/abc123/context?max_turns=10&max_tokens=2000
+          (returns bounded { conversation_summary?, conversation_history } with sources stripped,
+           auto-creating the session if needed)
+        - Persists the incoming user turn:
+          POST http://goc-session-service:3021/sessions/abc123/messages
+          { role: "user", content: "Why did Malenia fight Radahn?" }
 
-Step 3: Router Service classifies intent.
+Step 3: Router Service classifies intent using LangChain.js + GPT-4o-mini.
         - Builds prompt: "Route the following gaming query..." + user message.
         - Calls GPT-4o-mini.
         - Receives: { "route": "LORE", "confidence": 0.97 }
 
-Step 4: Router Service dispatches to the Lore Keeper Agent over HTTP/1.1 REST.
+Step 4: Router Service dispatches to the Lore Keeper Agent over HTTP/1.1 REST,
+        forwarding the bounded context so worker agents remain stateless and decoupled.
         POST http://goc-lore-agent:3011/chat {
           message: "Why did Malenia fight Radahn?",
           session_id: "abc123",
+          conversation_summary: "...",
           conversation_history: [...]
         }
 
@@ -298,7 +347,9 @@ Step 11: Lore Keeper Agent calls GPT-4o (large context, strong narrative reasoni
 Step 12: Lore Keeper Agent returns HTTP 200 { content, sources } from POST /chat
          to the Router Service.
 
-Step 13: Router Service appends the assistant turn to session history.
+Step 13: Router Service persists the assistant turn via Session Service:
+         POST http://goc-session-service:3021/sessions/abc123/messages
+         { role: "assistant", content: "...", agent_used: "LORE", sources: [...] }
          Emits WebSocket event "response" to the client:
          { content: "...", agent_used: "LORE", sources: [...] }
 
@@ -310,6 +361,7 @@ Step 14: CLI receives the "response" event and displays it with "[Lore Keeper]" 
 
 | Step | Expected latency |
 |---|---|
+| Session Service (Postgres read/write) | ~10–30 ms |
 | Router Agent (GPT-4o-mini) | ~300–500 ms |
 | Retriever (embed + pgvector) | ~200–400 ms |
 | Reranker (Cohere API) | ~300–600 ms |
@@ -548,8 +600,9 @@ by `goc-db-lore` (`:5432`) (see [Section 10](#10-known-issues)).
 ## 7. Data Model
 
 Each agent owns an isolated PostgreSQL 16 + pgvector database (`goc-db-lore :5432`,
-`goc-db-recommender :5433`, `goc-db-hardware :5434`). Because the database itself is the isolation
-boundary, no `agent_namespace` column is needed on any table.
+`goc-db-recommender :5433`, `goc-db-hardware :5434`), and the Session Service owns a dedicated
+PostgreSQL 16 relational database (`goc-db-sessions :5435`). Because each database is its own
+isolation boundary, no `agent_namespace` column is needed on any table.
 
 ### Existing tables (`goc-db-lore` — Milestone 0 schema)
 
@@ -596,6 +649,33 @@ CREATE INDEX ON t_fandom_document_chunks
 The `vector_ip_ops` operator class means all similarity queries must use the `<#>` (inner product)
 operator, not `<->` (L2) or `<=>` (cosine).
 
+### Session tables (`goc-db-sessions` — Milestone 2 schema)
+
+**`t_sessions`** — Chat session metadata owned by `goc-session-service`.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | VARCHAR(128) PK | Client-supplied or server-generated `session_id` (UUID/slug). |
+| `title` | VARCHAR(255) | Optional human-readable title (used by `goc-web` in Milestone 6). |
+| `summary` | TEXT | Nullable. Rolling summary of earlier turns maintained asynchronously via `GPT-4o-mini` (capped at 2,000 chars). |
+| `summarized_up_to_message_id` | BIGINT | Nullable. Highest `t_session_messages.id` folded into `summary`. |
+| `created_at` | TIMESTAMPTZ | Defaults to `NOW()`. |
+| `updated_at` | TIMESTAMPTZ | Updated whenever a message is appended; drives recent-first session listing. |
+
+**`t_session_messages`** — Ordered conversation turns per session.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | BIGSERIAL PK | Monotonic ordering within a session. |
+| `session_id` | VARCHAR(128) FK | References `t_sessions.id`. Cascades on delete. |
+| `role` | VARCHAR(20) | `'user'` or `'assistant'`. |
+| `content` | TEXT | Message text. |
+| `agent_used` | VARCHAR(50) | Nullable. Set on assistant turns (`'LORE'`, `'RECOMMENDATION'`, `'HARDWARE'`, `'GENERAL_CHAT'`). |
+| `sources` | JSONB | Nullable. Retrieved `ChunkResult[]` citations for assistant turns. |
+| `created_at` | TIMESTAMPTZ | Defaults to `NOW()`. |
+
+**Index:** `CREATE INDEX idx_session_messages_session_id_id ON t_session_messages (session_id, id DESC);` for fast last-*N* window queries.
+
 ### Per-agent tables to add in Milestones 3–4
 
 **`t_game_metadata`** (in `goc-db-recommender`) — Structured game metadata for the Gameplay Recommender.
@@ -641,11 +721,11 @@ operator, not `<->` (L2) or `<=>` (cosine).
 | **Vector database** | PostgreSQL 16 + pgvector (one instance per agent) | Avoids a separate vector DB service (Pinecone, Weaviate). Per-agent DB instances (`goc-db-lore`, `goc-db-recommender`, `goc-db-hardware`) give hard data isolation, independent schemas, and independent HNSW tuning. |
 | **HNSW index operator** | `vector_ip_ops` (inner product `<#>`) | Already in use. All retrieval queries must use `<#>`. Do NOT mix operators — using `<->` or `<=>` against a `vector_ip_ops` index will do a full scan. |
 | **Agent framework** | LangChain.js | Provides chains, tool definitions, memory, and ReAct loop primitives. Chosen over LlamaIndex.ts for the agent layer (LlamaIndex.ts is used for the ingestion chunker only) because LangChain has stronger agent tooling (tool-calling, ReAct, self-reflection patterns). |
-| **Service & gateway framework** | NestJS + Fastify adapter (resolved) | Used consistently across the Router Service (`goc-router-agent`), standalone worker agent microservices (`goc-lore-agent`, `goc-recommender-agent`, `goc-hardware-agent`), Retriever instances (`goc-rag-retriever`), and Reranker (`goc-reranker`). Provides structured DI, testability, and Fastify performance. |
+| **Service & gateway framework** | NestJS + Fastify adapter (resolved) | Used consistently across the Router Service (`goc-router-agent`), Session Service (`goc-session-service`), standalone worker agent microservices (`goc-lore-agent`, `goc-recommender-agent`, `goc-hardware-agent`), Retriever instances (`goc-rag-retriever`), and Reranker (`goc-reranker`). Provides structured DI, testability, and Fastify performance. |
 | **Retriever DB client & resilience** | node-postgres (`pg`) + Opossum + p-retry | `pg` Pool handles connection management; Opossum circuit breaker + p-retry provide resilient DB queries. |
 | **Reranking** | Cohere Rerank API (cross-encoder) | Fastest to integrate. Cohere's `rerank-english-v3.0` model is a strong general-purpose cross-encoder. Self-hosted `cross-encoder/ms-marco-MiniLM-L-6-v2` is the cost-optimized fallback once volume justifies it. |
 | **Ingestion chunker** | LlamaIndex `SentenceSplitter` | Sentence-aware splitting preserves semantic coherence in lore text. Already implemented. |
-| **Session/memory** | Window buffer (last N turns, stored in Router Service memory) | Sufficient for POC; passed to worker agents via `POST /chat` (`conversation_history`). Summarizing memory (`ConversationSummaryMemory`) and persistent memory (Redis) are deferred until multi-user production. |
+| **Session/memory** | `goc-session-service` (`:3021`) backed by PostgreSQL 16 (`goc-db-sessions :5435`) | Persists full history outside `goc-router-agent` and assembles token-budgeted, metadata-stripped context (`GET /sessions/:id/context`) combining an async rolling `summary` (`GPT-4o-mini`) with recent turns. Router forwards `conversation_summary` + bounded `conversation_history` in `POST /chat` (~5–20 KB cap) so worker agents stay decoupled. Optional Redis read-through caching is deferred to multi-user production. |
 
 ---
 
@@ -654,15 +734,16 @@ operator, not `<->` (L2) or `<=>` (cosine).
 ### Protocol
 
 The CLI ↔ Router Service channel uses **WebSockets** (socket.io). All internal service-to-service
-communication (**Router Service → Worker Agents**, **Worker Agent → Retriever**, **Worker Agent →
-Reranker**) uses **HTTP/1.1 REST** with JSON payloads. No message queues or gRPC in M1–M4 (adds
-operational complexity without measurable latency benefit at this scale).
+communication (**Router Service → Session Service**, **Router Service → Worker Agents**, **Worker
+Agent → Retriever**, **Worker Agent → Reranker**) uses **HTTP/1.1 REST** with JSON payloads. No
+message queues or gRPC in M1–M4 (adds operational complexity without measurable latency benefit at
+this scale).
 
 ### Canonical Port Map
 
 | Service | Port | Role |
 |---|---|---|
-| `goc-router-agent` | `3000` | WebSocket gateway, session memory, intent classifier, HTTP dispatcher |
+| `goc-router-agent` | `3000` | WebSocket gateway, intent classifier, HTTP dispatcher (stateless) |
 | `goc-retriever-lore` | `3001` | Lore Keeper retriever (`goc-rag-retriever`) |
 | `goc-retriever-recommender` | `3002` | Gameplay Recommender retriever (`goc-rag-retriever`) |
 | `goc-retriever-hardware` | `3003` | Hardware Expert retriever (`goc-rag-retriever`) |
@@ -670,23 +751,28 @@ operational complexity without measurable latency benefit at this scale).
 | `goc-recommender-agent` | `3012` | Gameplay Recommender standalone NestJS + Fastify agent (`POST /chat`, `GET /health`) |
 | `goc-hardware-agent` | `3013` | Hardware Expert standalone NestJS + Fastify agent (`POST /chat`, `GET /health`) |
 | `goc-reranker` | `3020` | Cross-encoder reranker (`POST /rerank`, `GET /health`) |
+| `goc-session-service` | `3021` | Persistent session, token-budgeted context assembly, and rolling summary service (`/sessions`, `/sessions/:id/context`, `/sessions/:id/messages`, `GET /health`) |
 | `goc-db-lore` | `5432` | Postgres 16 + pgvector for Lore Keeper (`VECTOR(384)`) |
 | `goc-db-recommender` | `5433` | Postgres 16 + pgvector for Gameplay Recommender (`VECTOR(384)`) |
 | `goc-db-hardware` | `5434` | Postgres 16 + pgvector for Hardware Expert (`VECTOR(384)`) |
+| `goc-db-sessions` | `5435` | Postgres 16 for Session Service (`t_sessions`, `t_session_messages`) |
 
 ### Call graph
 
 ```
 CLI Chat Client
   ⇄ WS /ws?session_id=<id> ⇄ goc-router-agent (:3000 — WebSocket gateway)
+      → HTTP GET /sessions/:id/context?max_turns=10&max_tokens=2000 → goc-session-service (:3021) → goc-db-sessions (:5435)
+      ← bounded { conversation_summary?, conversation_history }
       → [internal] Router intent classification (LangChain.js + GPT-4o-mini)
-      → HTTP POST /chat → Standalone Worker Agent (:3011 / :3012 / :3013)
+      → HTTP POST /chat (with conversation_summary + conversation_history) → Standalone Worker Agent (:3011 / :3012 / :3013)
           → HTTP POST /retrieve → Dedicated Retriever (:3001 / :3002 / :3003) → Per-Agent DB (:5432 / :5433 / :5434)
           ← candidate chunks
           → HTTP POST /rerank → goc-reranker (:3020, when RERANKER_ENABLED=true)
           ← reranked chunks
           → LLM generation (OpenAI / Anthropic)
       ← HTTP 200 { content, sources? }
+      → HTTP POST /sessions/:id/messages (assistant turn + sources) → goc-session-service (:3021)
   ← emit "response" { content, agent_used, sources }
 ```
 
@@ -694,18 +780,20 @@ CLI Chat Client
 
 | Failure | Handling |
 |---|---|
+| Session Service HTTP error / timeout | Router retries twice on transient 5xx/network error. If still unavailable on read, degrade gracefully with empty `conversation_history: []` and log a warning; on write failure, log the error and still emit the generated `response` to the client. |
 | Worker agent HTTP error / timeout | Router retries once on transient 5xx/network error; if still unavailable, emits a user-friendly `error` event to the CLI and logs `session_id` + `route`. |
 | Retriever returns empty results | Agent continues with empty context; LLM instructed to respond "I don't have enough information in my knowledge base to answer this." Do not hallucinate. |
 | Retriever HTTP error (4xx/5xx) | p-retry: 2 retries in agent layer (3 retries in retriever → Postgres with exponential backoff starting at 200 ms). Opossum circuit breaker in retriever opens after 50% error rate over 5 calls; resets after 30 s. |
 | Reranker unavailable | Fall through to un-reranked retriever results (degraded mode). Log warning. Do not fail the request. |
 | Router Agent LLM error | Default route to `GENERAL_CHAT` (safest fallback). Log error. |
 | Generation LLM error | Worker agent returns 502/503; Router Service emits a user-friendly `error` event and logs `session_id` and `route`. |
-| Postgres connection failure | Circuit breaker opens in the affected retriever; retriever returns 503. Other agents' databases remain completely unaffected. |
+| Postgres connection failure | Circuit breaker opens in the affected retriever (returns 503) or Session Service returns 503 (Router degrades history). Other databases remain completely unaffected. |
 
 ### Retry strategy
 
 | Service hop | Retries | Backoff |
 |---|---|---|
+| Router Service → Session Service (`/sessions/*`) | 2 retries on transient 5xx / timeout | Exponential backoff, min 200 ms |
 | Router Service → Worker Agent (`POST /chat`) | 1 retry on transient 5xx / timeout | Exponential backoff, min 300 ms |
 | Worker Agent → Retriever (`POST /retrieve`) | 2 retries, factor 2, min 300 ms | p-retry in agent layer |
 | Retriever → Postgres | 3 retries, factor 2, min 200 ms | p-retry + Opossum |
@@ -715,6 +803,7 @@ CLI Chat Client
 ### Health checks
 
 The Router Service `GET /health` probes all downstream services:
+- `GET /health` on the Session Service (`goc-session-service:3021`, verifying `goc-db-sessions:5435` via `SELECT 1`)
 - `GET /health` on each deployed Worker Agent (`goc-lore-agent:3011`, `goc-recommender-agent:3012`, `goc-hardware-agent:3013`)
 - `GET /health` on each deployed Retriever Service (`goc-retriever-lore:3001`, `goc-retriever-recommender:3002`, `goc-retriever-hardware:3003`)
 - `GET /health` on the Reranker Service (`goc-reranker:3020`, when deployed)
@@ -742,17 +831,17 @@ No blocking known issues remain before implementing `goc-lore-agent` (Milestone 
 |---|---|---|
 | GPT-4o vs. `claude-sonnet-4-6` for the Recommender | Both are strong at nuanced multi-criteria reasoning. Cost and latency differ. | Evaluate on 20+ recommendation queries before committing. |
 | Self-hosted reranker vs. Cohere | Cohere Rerank API is fast to ship; `ms-marco-MiniLM` is cheaper at scale. | Cost-sensitive decision. Start with Cohere; benchmark volume before switching. |
-| Session memory persistence | Currently in-process memory (lost on restart). Redis or Postgres-backed sessions needed for production. | Not a blocker for POC. Required before multi-user deployment. |
+| Hot-session Redis caching | `goc-session-service` bounds payloads via token-budgeted context + async rolling summaries in `goc-db-sessions`. High multi-user concurrency may later benefit from a Redis read-through cache in front of Postgres. | Not a blocker for Milestone 2. Revisit before multi-user production launch. |
 | Hybrid search (BM25 + semantic) | Named entities (character names, GPU model numbers) are retrieved poorly by semantic search alone. Postgres `tsvector` full-text search can complement pgvector. | Milestone 5 feature. Prioritize for Hardware Agent (exact component model matching) and upgrade Lore Keeper's `summarize_timeline_events` beyond M1 semantic top-k retrieval. |
 | Graph-based retrieval for lore | Character/faction relationships are graph-structured. Multi-hop lore queries ("Who are all the factions that serve Malenia?") would benefit from graph traversal. | Exploratory — not in current roadmap. |
 
-### Future work (Icebox — not in active M1–M5 roadmap)
+### Future work (Icebox — not in active M1–M6 roadmap)
 
 - **Embedding dimension upgrade (`384` → `1536` dims):** Increase from `VECTOR(384)` to full `1536`-dim `text-embedding-3-small` embeddings (`EMBEDDING_DIMENSIONS=1536`) for higher retrieval quality before production launch.
 - **Streaming responses:** Stream generation tokens via `chunk` WebSocket events from the Router
   Service to the CLI for lower perceived latency on long GPT-4o answers.
-- **Multi-user production deployment:** Replace in-process session memory with Redis. Add Postgres
-  connection pooling via PgBouncer per retriever DB.
+- **Multi-user production deployment:** Add Redis read-through caching in front of `goc-db-sessions`
+  if session read throughput demands it, and Postgres connection pooling via PgBouncer per database.
 - **Evaluation harness:** Automated retrieval quality scoring (MRR, nDCG) and generation quality
   scoring (RAGAS) on a labeled test set per agent. Target: 20+ queries per agent, retrieval
   recall >= 0.8 at top-5.
@@ -763,4 +852,4 @@ No blocking known issues remain before implementing `goc-lore-agent` (Milestone 
 - **Observability:** Structured JSON logging (already planned), distributed tracing (e.g.,
   OpenTelemetry) for end-to-end latency breakdown across services.
 - **RBAC / user accounts:** The current design assumes a single user. Multi-user requires
-  `user_id` on session state and the `fetch_user_library` tool.
+  `user_id` on `t_sessions` in `goc-db-sessions` and the `fetch_user_library` tool.
