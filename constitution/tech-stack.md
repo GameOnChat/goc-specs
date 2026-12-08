@@ -13,7 +13,8 @@ Every technology choice in GOC is made in service of one goal: grounding gamer q
 7. [LLM Models](#7-llm-models)
 8. [Session Memory](#8-session-memory)
 9. [Infrastructure and Dev Environment](#9-infrastructure-and-dev-environment)
-10. [Decision Log](#10-decision-log)
+10. [NestJS Service Structure](#10-nestjs-service-structure)
+11. [Decision Log](#11-decision-log)
 
 ---
 
@@ -197,7 +198,41 @@ All services run locally via Docker Compose or local Node.js processes. Each age
 
 ---
 
-## 10. Decision Log
+## 10. NestJS Service Structure
+
+Every NestJS microservice (`goc-rag-retriever`, `goc-lore-agent`, `goc-recommender-agent`, `goc-hardware-agent`, `goc-router-agent`, `goc-session-service`, `goc-reranker`) follows a uniform component-oriented folder layout under `src/`:
+
+```text
+src/
+├── app.module.ts
+├── main.ts
+├── <component_a>/
+│   └── ...
+└── <component_b>/
+    ├── controllers/              # if there are any
+    │   ├── <controller_a>.controller.ts
+    │   └── <controller_b>.controller.ts
+    ├── services/                 # if there are any
+    │   ├── <service_a>.service.ts
+    │   └── <service_b>.service.ts
+    ├── repositories/             # if there are any
+    │   ├── <repository_a>.service.ts
+    │   └── <repository_b>.service.ts
+    ├── dtos/                     # if there are any
+    │   ├── <dto_a>.dto.ts
+    │   └── <dto_b>.dto.ts
+    └── <component_b>.module.ts
+```
+
+**Conventions:**
+- Each top-level folder under `src/` is a feature or infrastructure **component** (e.g., `document/`, `embedder/`, `retrieve/`, `chat/`, `agent/`, `health/`, `common/`), anchored by its `<component>.module.ts` file.
+- Subfolders (`controllers/`, `services/`, `repositories/`, `dtos/`) are included only when the component actually contains files of that role — never create empty placeholder folders.
+- Co-locate unit test files (`*.spec.ts`) right next to the source files they test inside the same subfolder; place full-app integration tests under `test/`.
+- Shared cross-component contracts (DI tokens, interfaces, transport providers, utilities) live under `src/common/`.
+
+---
+
+## 11. Decision Log
 
 Remaining open choices, documented so they are not relitigated without new information.
 
